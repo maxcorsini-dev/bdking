@@ -27,7 +27,7 @@ fn make_sample(dir: &Path) -> PathBuf {
             "-pix_fmt",
             "yuv420p10le",
             "-x265-params",
-            "log-level=error",
+            "log-level=error:keyint=24:min-keyint=24:scenecut=0",
         ])
         .args(["-c:a", "ac3", "-b:a", "192k"])
         .args([
@@ -71,6 +71,7 @@ fn reencode_convert_and_mkv_with_real_ffmpeg() {
     std::fs::create_dir_all(&dir).unwrap();
     let src = make_sample(&dir);
 
+    let start = start_time(&src);
     // Le misure per PID devono trovare video e due audio.
     let sizes = bdr_formats_check(&src);
     assert!(
@@ -80,8 +81,21 @@ fn reencode_convert_and_mkv_with_real_ffmpeg() {
 
     // 1) Ricodifica x265 a due passate + conversione audio (il mux tsMuxeR lo saltiamo).
     let spec = JobSpec {
-        files: vec![src.clone()],
-        duration_secs: 4.0,
+        // Primo pezzo: solo i primi 2 secondi del file; secondo pezzo: tutto il file.
+        segments: vec![
+            Segment {
+                path: src.clone(),
+                in_secs: start,
+                out_secs: start + 2.0,
+            },
+            Segment {
+                path: src.clone(),
+                in_secs: start,
+                out_secs: start + 4.0,
+            },
+        ],
+        playlist: None,
+        duration_secs: 6.0,
         chapters_secs: vec![0.0],
         video: VideoTrack {
             pid: 0x1011,
@@ -152,6 +166,11 @@ fn reencode_convert_and_mkv_with_real_ffmpeg() {
         "{out}"
     );
     assert!(out.contains("ita"), "{out}");
+    let d = duration(&mkv.out_path);
+    assert!(
+        (d - 6.0).abs() < 0.4,
+        "durata {d}: i tagli dei pezzi non sono stati rispettati"
+    );
 
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -201,4 +220,34 @@ fn reads_hdr10_metadata_with_real_ffprobe() {
     assert_eq!(meta.master_display.as_deref(), Some(md));
     assert_eq!(meta.max_cll.as_deref(), Some("1000,400"));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn ffprobe_value(path: &Path, entry: &str) -> f64 {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            entry,
+            "-of",
+            "default=nw=1:nk=1",
+        ])
+        .arg(path)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .unwrap_or("0")
+        .trim()
+        .parse()
+        .unwrap_or(0.0)
+}
+
+fn start_time(path: &Path) -> f64 {
+    ffprobe_value(path, "format=start_time")
+}
+
+fn duration(path: &Path) -> f64 {
+    ffprobe_value(path, "format=duration")
 }

@@ -59,3 +59,63 @@ fn analyze_measures_each_track_of_the_main_title() {
     assert_eq!(a.sizes.total(), main.size_bytes);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn decoy_playlists_and_partial_clips() {
+    let root = std::env::temp_dir().join(format!("bdking-decoy-{}", std::process::id()));
+    let bdmv = root.join("BDMV");
+    for d in ["PLAYLIST", "STREAM", "CLIPINF"] {
+        std::fs::create_dir_all(bdmv.join(d)).unwrap();
+    }
+    let t = |secs: u32| secs * 45_000;
+    // Tre clip da 40 minuti; il film li usa in ordine, le esche li rimescolano
+    // e una ripete lo stesso clip.
+    for clip in ["00010", "00011", "00012"] {
+        std::fs::write(
+            bdmv.join(format!("CLIPINF/{clip}.clpi")),
+            common::build_clpi(t(600), t(600 + 2400)),
+        )
+        .unwrap();
+        let mut data = Vec::new();
+        for _ in 0..1000 {
+            data.extend_from_slice(&packet(0x1011));
+        }
+        std::fs::write(bdmv.join(format!("STREAM/{clip}.m2ts")), data).unwrap();
+    }
+    let full = |c: &'static str| (c, t(600), t(3000));
+    let film = common::build_mpls(&[full("00010"), full("00011"), full("00012")], &[0]);
+    let decoy = common::build_mpls(&[full("00012"), full("00010"), full("00011")], &[0]);
+    let looped = common::build_mpls(&[full("00010"), full("00010"), full("00011")], &[0]);
+    // Un estratto: solo metà del primo clip.
+    let half = common::build_mpls(&[("00010", t(600), t(1800))], &[]);
+    std::fs::write(bdmv.join("PLAYLIST/00001.mpls"), decoy).unwrap();
+    std::fs::write(bdmv.join("PLAYLIST/00002.mpls"), looped).unwrap();
+    std::fs::write(bdmv.join("PLAYLIST/00003.mpls"), film).unwrap();
+    std::fs::write(bdmv.join("PLAYLIST/00004.mpls"), half).unwrap();
+
+    let disc = Disc::open(&root).unwrap();
+    assert_eq!(
+        disc.main_title().unwrap().name,
+        "00003.mpls",
+        "{:?}",
+        disc.titles
+            .iter()
+            .map(|t| (&t.name, t.score()))
+            .collect::<Vec<_>>()
+    );
+    let looped = disc.titles.iter().find(|t| t.name == "00002.mpls").unwrap();
+    assert!(looped.repeats_clips);
+
+    let half = disc.titles.iter().find(|t| t.name == "00004.mpls").unwrap();
+    assert_eq!(half.size_bytes, 1000 * 192 / 2);
+    let a = disc
+        .analyze(half, ScanMode::Full, &Progress::default())
+        .unwrap();
+    assert_eq!(a.sizes.get(0x1011), 1000 * 192 / 2);
+
+    let seg = disc.segments(half);
+    assert_eq!(seg.len(), 1);
+    assert_eq!((seg[0].in_secs, seg[0].out_secs), (600.0, 1800.0));
+    assert!(seg[0].path.ends_with("00010.m2ts"));
+    std::fs::remove_dir_all(root).unwrap();
+}

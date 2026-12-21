@@ -143,7 +143,7 @@ fn run_all(steps: &[Step], st: &Arc<JobState>) -> Outcome {
             i.step_label = step.label.clone();
             i.step_fraction = 0.0;
         }
-        if let Some((path, content)) = &step.write_file {
+        for (path, content) in &step.write_files {
             if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }

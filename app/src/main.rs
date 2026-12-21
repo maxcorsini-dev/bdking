@@ -79,6 +79,7 @@ struct App {
     two_pass: bool,
     job: Option<Arc<JobState>>,
     job_work_dir: Option<PathBuf>,
+    show_all_titles: bool,
 }
 
 const PRESETS_X26X: [&str; 4] = ["medium", "slow", "slower", "veryslow"];
@@ -101,6 +102,7 @@ impl App {
             two_pass: true,
             job: None,
             job_work_dir: None,
+            show_all_titles: false,
         }
     }
 
@@ -378,7 +380,15 @@ impl App {
             .and_then(|v| v.frame_rate)
             .and_then(bdr_formats::frame_rate_str)
             .map(String::from);
-        let files = disc.title_files(title);
+        let segments: Vec<bdr_job::Segment> = disc
+            .segments(title)
+            .into_iter()
+            .map(|g| bdr_job::Segment {
+                path: g.path,
+                in_secs: g.in_secs,
+                out_secs: g.out_secs,
+            })
+            .collect();
         let video_pid = video.track.pid;
 
         let reencode = match &report.verdict {
@@ -390,7 +400,7 @@ impl App {
                     Encoder::X264
                 };
                 let hdr = if encoder == Encoder::X265 {
-                    probe_hdr(&files, video_pid)
+                    probe_hdr(&segments, video_pid)
                 } else {
                     None
                 };
@@ -411,7 +421,8 @@ impl App {
         };
 
         Some(JobSpec {
-            files,
+            playlist: Some(disc.playlist_path(title)),
+            segments,
             duration_secs: title.playlist.duration_secs(),
             chapters_secs: title.playlist.chapter_times_secs(),
             video: VideoTrack {
@@ -480,9 +491,9 @@ fn audio_codec(c: Option<Codec>) -> AudioCodec {
 }
 
 /// Legge i metadati HDR10 del video con ffprobe (un solo fotogramma).
-fn probe_hdr(files: &[PathBuf], pid: u16) -> Option<bdr_job::HdrMeta> {
+fn probe_hdr(segments: &[bdr_job::Segment], pid: u16) -> Option<bdr_job::HdrMeta> {
     let ffprobe = bdr_tools::find(Tool::Ffprobe)?;
-    let input = bdr_job::ffmpeg_input(files);
+    let input = segments.first()?.path.to_string_lossy().into_owned();
     let out = std::process::Command::new(ffprobe)
         .args(bdr_job::hdr::ffprobe_args(&input, pid))
         .output()
@@ -677,36 +688,59 @@ impl App {
             };
 
             let mut clicked = None;
-            ui.collapsing(format!("Titoli ({})", disc.titles.len()), |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("titles")
-                    .max_height(160.0)
-                    .show(ui, |ui| {
-                        egui::Grid::new("titles_grid")
-                            .striped(true)
-                            .num_columns(4)
-                            .show(ui, |ui| {
-                                for (i, t) in disc.titles.iter().enumerate() {
-                                    let is_main =
-                                        disc.main_title().is_some_and(|m| m.name == t.name);
-                                    let label = if is_main {
-                                        format!("{} (principale)", t.name)
-                                    } else {
-                                        t.name.clone()
-                                    };
-                                    if ui
-                                        .selectable_label(i == self.selected_title, label)
-                                        .clicked()
-                                    {
-                                        clicked = Some(i);
-                                    }
-                                    ui.label(fmt_duration(t.playlist.duration_secs()));
-                                    ui.label(format!("{} capitoli", t.playlist.chapters()));
-                                    ui.label(space_bar::gb(t.size_bytes));
-                                    ui.end_row();
-                                }
-                            });
+            let candidates = disc.titles.iter().filter(|t| t.is_candidate()).count();
+            egui::CollapsingHeader::new(format!(
+                "Scegli il titolo: {candidates} possibili film su {} playlist",
+                disc.titles.len()
+            ))
+            .default_open(true)
+            .show(ui, |ui| {
+                if candidates > 1 {
+                    ui.label(
+                        egui::RichText::new(
+                            "Molti dischi contengono playlist \"esca\". Quella con ★ è la più probabile: \
+                             se le lingue o la durata non tornano, scegline un'altra.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                }
+                ui.checkbox(&mut self.show_all_titles, "Mostra anche menu, trailer ed extra");
+                egui::ScrollArea::vertical().id_salt("titles").max_height(190.0).show(ui, |ui| {
+                    egui::Grid::new("titles_grid").striped(true).num_columns(6).show(ui, |ui| {
+                        ui.strong("Playlist");
+                        ui.strong("Durata");
+                        ui.strong("Pezzi");
+                        ui.strong("Spazio");
+                        ui.strong("Audio");
+                        ui.strong("Sottotitoli");
+                        ui.end_row();
+                        for (i, t) in disc.titles.iter().enumerate() {
+                            if !self.show_all_titles && !t.is_candidate() && i != self.selected_title {
+                                continue;
+                            }
+                            let star = if i == 0 && t.is_candidate() { "★ " } else { "" };
+                            if ui
+                                .selectable_label(i == self.selected_title, format!("{star}{}", t.name))
+                                .clicked()
+                            {
+                                clicked = Some(i);
+                            }
+                            ui.label(fmt_duration(t.playlist.duration_secs()));
+                            let pieces = t.playlist.items.len().to_string();
+                            if t.repeats_clips {
+                                ui.label(pieces + " (ripete clip)")
+                                    .on_hover_text("Lo stesso clip compare più volte: tipico delle playlist esca.");
+                            } else {
+                                ui.label(pieces);
+                            }
+                            ui.label(space_bar::gb(t.size_bytes));
+                            ui.label(t.audio_languages.join(", "));
+                            ui.label(t.subtitle_count.to_string());
+                            ui.end_row();
+                        }
                     });
+                });
             });
             if let Some(i) = clicked {
                 self.select_title(i);

@@ -38,6 +38,15 @@ impl PidSizes {
         self.bytes.values().sum()
     }
 
+    /// Aggiunge `other` moltiplicato per `factor` (la parte di clip usata).
+    pub fn merge_scaled(&mut self, other: &PidSizes, factor: f64) {
+        for (pid, b) in &other.bytes {
+            *self.bytes.entry(*pid).or_default() += (*b as f64 * factor).round() as u64;
+        }
+        self.scanned += other.scanned;
+        self.file_size += (other.file_size as f64 * factor).round() as u64;
+    }
+
     pub fn merge(&mut self, other: &PidSizes) {
         for (pid, b) in &other.bytes {
             *self.bytes.entry(*pid).or_default() += b;

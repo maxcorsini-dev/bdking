@@ -89,10 +89,22 @@ pub enum Output {
     Mkv,
 }
 
+/// Pezzo di un file `.m2ts` usato dalla playlist, con inizio e fine in secondi
+/// sull'orologio del file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Segment {
+    pub path: PathBuf,
+    pub in_secs: f64,
+    pub out_secs: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobSpec {
-    /// File `.m2ts` del titolo, nell'ordine di riproduzione.
-    pub files: Vec<PathBuf>,
+    /// Pezzi del titolo, nell'ordine di riproduzione.
+    pub segments: Vec<Segment>,
+    /// Playlist `.mpls` del titolo: tsMuxeR la legge direttamente e rispetta
+    /// ordine e tagli dei clip.
+    pub playlist: Option<PathBuf>,
     pub duration_secs: f64,
     pub chapters_secs: Vec<f64>,
     pub video: VideoTrack,
@@ -128,7 +140,7 @@ pub struct Step {
     /// Peso relativo nella barra di avanzamento complessiva.
     pub weight: f64,
     /// File da scrivere prima di eseguire il passo (es. il `.meta` di tsMuxeR).
-    pub write_file: Option<(PathBuf, String)>,
+    pub write_files: Vec<(PathBuf, String)>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -147,29 +159,72 @@ fn path_str(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
-/// Ingresso FFmpeg che concatena i file del titolo (protocollo `concat:`).
-pub fn ffmpeg_input(files: &[PathBuf]) -> String {
-    if files.len() == 1 {
-        return path_str(&files[0]);
+/// Elenco per il demuxer `concat` di FFmpeg: ogni pezzo con inizio e fine,
+/// così FFmpeg legge esattamente quello che riproduce la playlist.
+///
+/// Il demuxer `concat` non conserva i PID: per questo dichiariamo i flussi con
+/// `exact_stream_id`, e nell'uscita il flusso `n` è il PID `pids[n]`.
+pub fn ffconcat(segments: &[Segment], pids: &[u16]) -> String {
+    let mut out = s("ffconcat version 1.0\n");
+    for pid in pids {
+        out.push_str(&format!("stream\nexact_stream_id {pid:#x}\n"));
     }
-    let joined: Vec<String> = files.iter().map(|f| path_str(f)).collect();
-    format!("concat:{}", joined.join("|"))
+    for seg in segments {
+        let p = path_str(&seg.path).replace('\'', "'\\''");
+        out.push_str(&format!(
+            "file '{p}'\ninpoint {:.6}\noutpoint {:.6}\n",
+            seg.in_secs, seg.out_secs
+        ));
+    }
+    out
 }
 
-fn ffmpeg_common(input: &str) -> Vec<String> {
+pub fn ffconcat_path(spec: &JobSpec) -> PathBuf {
+    spec.work_dir.join("titolo.ffconcat")
+}
+
+fn ffmpeg_common(spec: &JobSpec) -> Vec<String> {
     vec![
         s("-hide_banner"),
         s("-nostats"),
         s("-y"),
         s("-progress"),
         s("pipe:1"),
+        s("-f"),
+        s("concat"),
+        s("-safe"),
+        s("0"),
         s("-i"),
-        s(input),
+        path_str(&ffconcat_path(spec)),
     ]
 }
 
-fn pid_map(pid: u16) -> String {
-    format!("0:i:{pid:#x}")
+/// Frequenza esatta per FFmpeg ("23.976" diventa "24000/1001").
+pub fn exact_rate(fps: Option<&str>) -> String {
+    match fps {
+        Some("23.976") => s("24000/1001"),
+        Some("29.97") => s("30000/1001"),
+        Some("59.94") => s("60000/1001"),
+        Some(f) => s(f),
+        None => s("24000/1001"),
+    }
+}
+
+/// PID dichiarati nell'elenco `ffconcat`, in quest'ordine.
+pub fn concat_pids(spec: &JobSpec) -> Vec<u16> {
+    let mut v = vec![spec.video.pid];
+    v.extend(spec.audio.iter().map(|a| a.pid));
+    v.extend(spec.subtitles.iter().map(|t| t.pid));
+    v
+}
+
+/// Indice del flusso FFmpeg che corrisponde a un PID.
+fn pid_map(spec: &JobSpec, pid: u16) -> String {
+    let i = concat_pids(spec)
+        .iter()
+        .position(|p| *p == pid)
+        .unwrap_or(0);
+    format!("0:{i}")
 }
 
 pub fn video_es_path(spec: &JobSpec) -> PathBuf {
@@ -290,12 +345,15 @@ fn fmt_time(secs: f64) -> String {
 
 /// Contenuto del file `.meta` che descrive a tsMuxeR cosa mettere nel disco.
 pub fn tsmuxer_meta(spec: &JobSpec) -> String {
-    let sources = spec
-        .files
-        .iter()
-        .map(|f| format!("\"{}\"", path_str(f)))
-        .collect::<Vec<_>>()
-        .join("+");
+    let sources = match &spec.playlist {
+        Some(pl) => format!("\"{}\"", path_str(pl)),
+        None => spec
+            .segments
+            .iter()
+            .map(|f| format!("\"{}\"", path_str(&f.path)))
+            .collect::<Vec<_>>()
+            .join("+"),
+    };
     let mut opts = vec![s(
         "MUXOPT --no-pcr-on-video-pid --new-audio-pes --vbr --vbv-len=500",
     )];
@@ -363,10 +421,13 @@ pub fn tsmuxer_meta(spec: &JobSpec) -> String {
 
 /// Traduce un lavoro nella sequenza di comandi da eseguire.
 pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
-    if spec.files.is_empty() {
+    if spec.segments.is_empty() {
         return Err(BuildError::NoFiles);
     }
-    let input = ffmpeg_input(&spec.files);
+    let concat = vec![(
+        ffconcat_path(spec),
+        ffconcat(&spec.segments, &concat_pids(spec)),
+    )];
     let dur = spec.duration_secs;
     let mut steps = Vec::new();
 
@@ -389,10 +450,10 @@ pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
         };
         let n_passes = passes.len();
         for pass in passes {
-            let mut a = ffmpeg_common(&input);
+            let mut a = ffmpeg_common(spec);
             a.extend([
                 s("-map"),
-                pid_map(spec.video.pid),
+                pid_map(spec, spec.video.pid),
                 s("-an"),
                 s("-sn"),
                 s("-dn"),
@@ -406,6 +467,15 @@ pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
                 s(pix),
             ]);
             a.extend([s("-b:v"), format!("{}k", r.video_kbps)]);
+            // Stessa cadenza fissa in entrambe le passate: ai punti di giunzione tra
+            // i pezzi FFmpeg potrebbe altrimenti duplicare fotogrammi in modo diverso,
+            // e la seconda passata di x265 fallirebbe.
+            a.extend([
+                s("-fps_mode"),
+                s("cfr"),
+                s("-r"),
+                exact_rate(spec.video.fps.as_deref()),
+            ]);
             let (key, params) = encoder_params(r, &spec.video, pass);
             a.extend([key, params]);
             let first_of_two = matches!(pass, Some((1, _))) && n_passes == 2;
@@ -428,7 +498,7 @@ pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
                 args: a,
                 progress: ProgressKind::Ffmpeg { duration_secs: dur },
                 weight: if first_of_two { 0.6 } else { 1.0 },
-                write_file: None,
+                write_files: concat.clone(),
             });
         }
     }
@@ -437,8 +507,14 @@ pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
     let convert_audio = spec.output != Output::Mkv;
     for t in spec.audio.iter().filter(|_| convert_audio) {
         if let Some(kbps) = t.convert_to_ac3_kbps {
-            let mut a = ffmpeg_common(&input);
-            a.extend([s("-map"), pid_map(t.pid), s("-vn"), s("-sn"), s("-dn")]);
+            let mut a = ffmpeg_common(spec);
+            a.extend([
+                s("-map"),
+                pid_map(spec, t.pid),
+                s("-vn"),
+                s("-sn"),
+                s("-dn"),
+            ]);
             a.extend([
                 s("-c:a"),
                 s("ac3"),
@@ -457,7 +533,7 @@ pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
                 args: a,
                 progress: ProgressKind::Ffmpeg { duration_secs: dur },
                 weight: 0.05,
-                write_file: None,
+                write_files: concat.clone(),
             });
         }
     }
@@ -471,20 +547,20 @@ pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
                 args: vec![path_str(&meta_path), path_str(&spec.out_path)],
                 progress: ProgressKind::TsMuxer,
                 weight: 0.15,
-                write_file: Some((meta_path, tsmuxer_meta(spec))),
+                write_files: vec![(meta_path, tsmuxer_meta(spec))],
             });
         }
         Output::Mkv => {
             if spec.reencode.is_some() {
                 return Err(BuildError::Unsupported);
             }
-            let mut a = ffmpeg_common(&input);
-            a.extend([s("-map"), pid_map(spec.video.pid)]);
+            let mut a = ffmpeg_common(spec);
+            a.extend([s("-map"), pid_map(spec, spec.video.pid)]);
             for t in &spec.audio {
-                a.extend([s("-map"), pid_map(t.pid)]);
+                a.extend([s("-map"), pid_map(spec, t.pid)]);
             }
             for t in &spec.subtitles {
-                a.extend([s("-map"), pid_map(t.pid)]);
+                a.extend([s("-map"), pid_map(spec, t.pid)]);
             }
             a.extend([
                 s("-c"),
@@ -499,7 +575,7 @@ pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
                 args: a,
                 progress: ProgressKind::Ffmpeg { duration_secs: dur },
                 weight: 0.15,
-                write_file: None,
+                write_files: concat.clone(),
             });
         }
     }
@@ -512,10 +588,19 @@ mod tests {
 
     fn spec(reencode: Option<Reencode>, output: Output) -> JobSpec {
         JobSpec {
-            files: vec![
-                PathBuf::from("/src/BDMV/STREAM/00001.m2ts"),
-                PathBuf::from("/src/BDMV/STREAM/00002.m2ts"),
+            segments: vec![
+                Segment {
+                    path: PathBuf::from("/src/BDMV/STREAM/00001.m2ts"),
+                    in_secs: 600.0,
+                    out_secs: 3000.0,
+                },
+                Segment {
+                    path: PathBuf::from("/src/BDMV/STREAM/00002.m2ts"),
+                    in_secs: 600.0,
+                    out_secs: 6600.0,
+                },
             ],
+            playlist: Some(PathBuf::from("/src/BDMV/PLAYLIST/00800.mpls")),
             duration_secs: 8400.0,
             chapters_secs: vec![0.0, 312.5],
             video: VideoTrack {
@@ -575,7 +660,7 @@ mod tests {
         assert!(lines[0].starts_with("MUXOPT"));
         assert!(lines[0].contains("--blu-ray-v3"));
         assert!(lines[0].contains("--custom-chapters=00:00:00.000;00:05:12.500"));
-        let src = "\"/src/BDMV/STREAM/00001.m2ts\"+\"/src/BDMV/STREAM/00002.m2ts\"";
+        let src = "\"/src/BDMV/PLAYLIST/00800.mpls\"";
         assert_eq!(lines[1], format!("V_MPEGH/ISO/HEVC, {src}, track=4113"));
         assert_eq!(lines[2], format!("V_MPEGH/ISO/HEVC, {src}, track=4117"));
         assert_eq!(lines[3], format!("A_AC3, {src}, track=4352, lang=eng"));
@@ -587,16 +672,40 @@ mod tests {
     }
 
     #[test]
+    fn without_playlist_tsmuxer_joins_files() {
+        let mut sp = spec(None, Output::BdmvFolder);
+        sp.playlist = None;
+        let m = tsmuxer_meta(&sp);
+        assert!(m.contains(
+            "\"/src/BDMV/STREAM/00001.m2ts\"+\"/src/BDMV/STREAM/00002.m2ts\", track=4113"
+        ));
+    }
+
+    #[test]
     fn remux_steps_only_convert_audio_and_mux() {
         let steps = build_steps(&spec(None, Output::Iso)).unwrap();
         assert_eq!(steps.len(), 2);
         assert_eq!(steps[0].tool, Tool::Ffmpeg);
-        assert!(steps[0].args.contains(&s("0:i:0x1101")));
-        assert!(steps[0].args.contains(&s(
-            "concat:/src/BDMV/STREAM/00001.m2ts|/src/BDMV/STREAM/00002.m2ts"
-        )));
+        assert!(
+            steps[0].args.contains(&s("0:2")),
+            "audio ita = terzo flusso dichiarato"
+        );
+        assert!(steps[0]
+            .args
+            .windows(2)
+            .any(|w| w[0] == "-f" && w[1] == "concat"));
+        let (path, list) = &steps[0].write_files[0];
+        assert_eq!(path_str(path), work("titolo.ffconcat"));
+        assert_eq!(
+            list,
+            "ffconcat version 1.0\n\
+             stream\nexact_stream_id 0x1011\nstream\nexact_stream_id 0x1100\n\
+             stream\nexact_stream_id 0x1101\nstream\nexact_stream_id 0x1200\n\
+             file '/src/BDMV/STREAM/00001.m2ts'\ninpoint 600.000000\noutpoint 3000.000000\n\
+             file '/src/BDMV/STREAM/00002.m2ts'\ninpoint 600.000000\noutpoint 6600.000000\n"
+        );
         assert_eq!(steps[1].tool, Tool::TsMuxer);
-        assert!(steps[1].write_file.is_some());
+        assert_eq!(steps[1].write_files.len(), 1);
     }
 
     #[test]
@@ -666,7 +775,7 @@ mod tests {
     fn mkv_copy_maps_all_kept_pids() {
         let steps = build_steps(&spec(None, Output::Mkv)).unwrap();
         let last = steps.last().unwrap();
-        for pid in ["0:i:0x1011", "0:i:0x1100", "0:i:0x1200"] {
+        for pid in ["0:0", "0:1", "0:3"] {
             assert!(last.args.contains(&s(pid)), "{pid}");
         }
         assert!(matches!(

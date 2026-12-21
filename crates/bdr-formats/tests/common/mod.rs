@@ -82,3 +82,38 @@ pub fn build_mpls(items: &[(&str, u32, u32)], chapters: &[u32]) -> Vec<u8> {
     out.extend(marks);
     out
 }
+
+/// File CLPI minimo con una sola sequenza STC da `start` a `end` (45 kHz).
+pub fn build_clpi(start: u32, end: u32) -> Vec<u8> {
+    let seq_start = 60u32;
+    let mut seq = Vec::new();
+    seq.push(0); // riservato
+    seq.push(1); // una sequenza ATC
+    seq.extend(0u32.to_be_bytes()); // SPN_ATC_start
+    seq.push(1); // una sequenza STC
+    seq.push(0); // offset_STC_id
+    seq.extend(0x1001u16.to_be_bytes()); // PCR_PID
+    seq.extend(0u32.to_be_bytes()); // SPN_STC_start
+    seq.extend(start.to_be_bytes());
+    seq.extend(end.to_be_bytes());
+    let prog_start = seq_start + 4 + seq.len() as u32;
+    let mut out = Vec::new();
+    out.extend(b"HDMV0200");
+    out.extend(seq_start.to_be_bytes());
+    out.extend(prog_start.to_be_bytes());
+    out.resize(40, 0);
+    // ClipInfo: lunghezza, riservati, tipo, applicazione, flag, rate, pacchetti.
+    out.extend(16u32.to_be_bytes());
+    out.extend([0u8; 2]);
+    out.extend([1, 1]);
+    out.extend([0u8; 4]);
+    out.extend(0u32.to_be_bytes());
+    out.extend(0u32.to_be_bytes());
+    out.resize(seq_start as usize, 0);
+    out.extend((seq.len() as u32).to_be_bytes());
+    out.extend(seq);
+    // ProgramInfo vuota.
+    out.extend(2u32.to_be_bytes());
+    out.extend([0u8, 0u8]);
+    out
+}
