@@ -160,7 +160,7 @@ fn reencode_convert_and_mkv_with_real_ffmpeg() {
 fn bdr_formats_check(path: &Path) -> (u64, u64) {
     let data = std::fs::read(path).unwrap();
     let (mut video, mut audio) = (0u64, 0u64);
-    for p in data.chunks_exact(192) {
+    for p in data.as_chunks::<192>().0 {
         assert_eq!(p[4], 0x47, "pacchetto M2TS non allineato");
         let pid = (u16::from(p[5] & 0x1f) << 8) | u16::from(p[6]);
         match pid {
