@@ -1,0 +1,10 @@
+[package]
+name = "bdr-plan"
+description = "Calcolo del bitrate per far entrare un titolo in un supporto di dimensione fissa"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true

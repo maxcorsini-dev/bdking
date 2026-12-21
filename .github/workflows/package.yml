@@ -1,0 +1,53 @@
+name: Installer
+
+# Crea gli installer con tutti gli strumenti inclusi.
+# Si avvia a mano (Actions > Installer > Run workflow) o con un tag v*.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows
+            formats: nsis
+          - os: ubuntu-latest
+            platform: linux
+            formats: deb,appimage
+          - os: macos-latest
+            platform: macos
+            formats: dmg
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Scarica gli strumenti inclusi
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python packaging/fetch-tools.py --platform ${{ matrix.platform }}
+      - name: Prepara la cartella tools
+        shell: bash
+        run: |
+          rm -rf packaging/tools-cache/current
+          cp -R packaging/tools-cache/${{ matrix.platform }} packaging/tools-cache/current
+          ls -R packaging/tools-cache/current | head -50
+      - name: Installa cargo-packager
+        run: cargo install cargo-packager --locked
+      - name: Crea l'installer
+        working-directory: app
+        run: cargo packager --release --formats ${{ matrix.formats }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bdking-${{ matrix.platform }}
+          path: |
+            target/installers/*
+            !target/installers/**/*.d

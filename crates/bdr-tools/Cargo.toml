@@ -1,0 +1,10 @@
+[package]
+name = "bdr-tools"
+description = "Ricerca degli strumenti esterni inclusi nell'installer (ffmpeg, mkvmerge, tsMuxeR, NVEncC...)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true

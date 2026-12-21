@@ -1,0 +1,29 @@
+[package]
+name = "bdking"
+description = "Interfaccia grafica di bdking"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bdr-formats = { path = "../crates/bdr-formats" }
+bdr-plan = { path = "../crates/bdr-plan" }
+bdr-tools = { path = "../crates/bdr-tools" }
+eframe = "0.31"
+rfd = "0.15"
+
+# Installer: `cargo packager --release` dopo aver eseguito
+# `python packaging/fetch-tools.py --platform <os>` e copiato il risultato in
+# packaging/tools-cache/current (lo fa la CI di packaging).
+[package.metadata.packager]
+product-name = "bdking"
+identifier = "io.github.maxcorsini-dev.bdking"
+category = "Video"
+description = "Ricompressione di Blu-ray e DVD in chiaro verso BD-25, BD-9, BD-5 e MKV"
+licenseFile = "../LICENSE"
+before-packaging-command = "cargo build --release -p bdking"
+out-dir = "../target/installers"
+resources = [
+  { src = "../packaging/tools-cache/current", target = "tools" },
+  "../THIRD_PARTY.md",
+]

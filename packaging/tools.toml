@@ -1,0 +1,58 @@
+# Strumenti esterni inclusi negli installer di bdking.
+# `fetch-tools.py` legge questo file, scarica gli archivi per la piattaforma
+# richiesta e copia gli eseguibili in packaging/tools-cache/<piattaforma>/.
+#
+# Tutti gli strumenti sono software libero ridistribuibile. Per quelli GPL
+# l'installer include THIRD_PARTY.md con i link al codice sorgente.
+#
+# ATTENZIONE: i nomi degli asset sono da verificare al primo giro della CI di
+# packaging; i progetti a volte cambiano lo schema dei nomi.
+
+[ffmpeg]
+license = "GPL-3.0 (build con libx264, libx265)"
+source = "https://ffmpeg.org/download.html#get-sources"
+binaries = ["ffmpeg", "ffprobe"]
+required = true
+windows = { github = "BtbN/FFmpeg-Builds", tag = "latest", asset = 'ffmpeg-master-latest-win64-gpl\.zip$' }
+linux = { github = "BtbN/FFmpeg-Builds", tag = "latest", asset = 'ffmpeg-master-latest-linux64-gpl\.tar\.xz$' }
+macos = { urls = ["https://evermeet.cx/ffmpeg/getrelease/zip", "https://evermeet.cx/ffmpeg/getrelease/ffprobe/zip"] }
+
+[mkvtoolnix]
+license = "GPL-2.0"
+source = "https://codeberg.org/mbunkus/mkvtoolnix"
+binaries = ["mkvmerge"]
+required = true
+version = "93.0"
+windows = { urls = ["https://mkvtoolnix.download/windows/releases/{version}/mkvtoolnix-64-bit-{version}.7z"] }
+linux = { urls = ["https://mkvtoolnix.download/appimage/MKVToolNix_GUI-{version}-x86_64.AppImage"] }
+macos = { urls = ["https://mkvtoolnix.download/macos/MKVToolNix-{version}.dmg"] }
+
+[tsmuxer]
+license = "Apache-2.0"
+source = "https://github.com/justdan96/tsMuxer"
+binaries = ["tsMuxeR"]
+required = true
+windows = { github = "justdan96/tsMuxer", tag = "latest", asset = '(?i)w(in)?64.*\.zip$' }
+linux = { github = "justdan96/tsMuxer", tag = "latest", asset = '(?i)(lnx|linux).*\.zip$' }
+macos = { github = "justdan96/tsMuxer", tag = "latest", asset = '(?i)mac.*\.zip$' }
+
+[nvencc]
+license = "MIT"
+source = "https://github.com/rigaya/NVEnc"
+binaries = ["NVEncC"]
+required = false
+windows = { github = "rigaya/NVEnc", tag = "latest", asset = '(?i)NVEncC_.*_x64\.7z$' }
+
+[qsvencc]
+license = "MIT"
+source = "https://github.com/rigaya/QSVEnc"
+binaries = ["QSVEncC"]
+required = false
+windows = { github = "rigaya/QSVEnc", tag = "latest", asset = '(?i)QSVEncC_.*_x64\.7z$' }
+
+[vceencc]
+license = "MIT"
+source = "https://github.com/rigaya/VCEEnc"
+binaries = ["VCEEncC"]
+required = false
+windows = { github = "rigaya/VCEEnc", tag = "latest", asset = '(?i)VCEEncC_.*_x64\.7z$' }

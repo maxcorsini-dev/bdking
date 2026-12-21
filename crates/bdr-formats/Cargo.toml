@@ -1,0 +1,10 @@
+[package]
+name = "bdr-formats"
+description = "Parser dei formati Blu-ray (MPLS, CLPI) senza dipendenze native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
