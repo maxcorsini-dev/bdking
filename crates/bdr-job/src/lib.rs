@@ -550,6 +550,11 @@ mod tests {
         }
     }
 
+    /// Percorso nella cartella di lavoro con il separatore del sistema.
+    fn work(name: &str) -> String {
+        path_str(&PathBuf::from("/tmp/work").join(name))
+    }
+
     fn x265() -> Reencode {
         Reencode {
             encoder: Encoder::X265,
@@ -574,7 +579,10 @@ mod tests {
         assert_eq!(lines[1], format!("V_MPEGH/ISO/HEVC, {src}, track=4113"));
         assert_eq!(lines[2], format!("V_MPEGH/ISO/HEVC, {src}, track=4117"));
         assert_eq!(lines[3], format!("A_AC3, {src}, track=4352, lang=eng"));
-        assert_eq!(lines[4], "A_AC3, \"/tmp/work/audio_1101.ac3\", lang=ita");
+        assert_eq!(
+            lines[4],
+            format!("A_AC3, \"{}\", lang=ita", work("audio_1101.ac3"))
+        );
         assert_eq!(lines[5], format!("S_HDMV/PGS, {src}, track=4608, lang=ita"));
     }
 
@@ -599,7 +607,7 @@ mod tests {
         let p1 = &steps[0].args;
         let p2 = &steps[1].args;
         assert!(p1.contains(&s("null")));
-        assert!(p2.contains(&s("/tmp/work/video.hevc")));
+        assert!(p2.contains(&work("video.hevc")));
         assert!(p2.contains(&s("yuv420p10le")));
         assert!(p2.contains(&s("42000k")));
         let params = &p2[p2.iter().position(|a| a == "-x265-params").unwrap() + 1];
@@ -615,9 +623,11 @@ mod tests {
             assert!(params.contains(want), "manca {want} in {params}");
         }
         let meta = tsmuxer_meta(&sp);
-        assert!(meta.contains(
-            "V_MPEGH/ISO/HEVC, \"/tmp/work/video.hevc\", insertSEI, contSPS, fps=23.976"
-        ));
+        let want = format!(
+            "V_MPEGH/ISO/HEVC, \"{}\", insertSEI, contSPS, fps=23.976",
+            work("video.hevc")
+        );
+        assert!(meta.contains(&want));
         assert!(
             !meta.contains("track=4113"),
             "il video originale non va rimesso"
@@ -648,7 +658,7 @@ mod tests {
         let a = &steps[0].args;
         let params = &a[a.iter().position(|x| x == "-x264-params").unwrap() + 1];
         assert!(params.contains("bluray-compat=1") && params.contains("level=4.1"));
-        assert!(a.contains(&s("/tmp/work/video.264")));
+        assert!(a.contains(&work("video.264")));
         assert!(tsmuxer_meta(&sp).contains("--blu-ray "));
     }
 
