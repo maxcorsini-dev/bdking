@@ -66,7 +66,7 @@ pub struct Progress {
 
 /// Conta i pacchetti di un blocco di dati allineato a 192 byte.
 pub fn count_packets(buf: &[u8], into: &mut BTreeMap<u16, u64>) {
-    for pkt in buf.chunks_exact(PACKET) {
+    for pkt in buf.as_chunks::<PACKET>().0 {
         if pkt[SYNC_OFFSET] != 0x47 {
             continue;
         }

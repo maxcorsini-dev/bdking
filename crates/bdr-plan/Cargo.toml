@@ -4,6 +4,8 @@ description = "Calcolo del bitrate per far entrare un titolo in un supporto di d
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 thiserror.workspace = true

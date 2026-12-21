@@ -4,7 +4,8 @@ description = "Ricerca degli strumenti esterni inclusi nell'installer (ffmpeg, m
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 
 [dependencies]
-thiserror.workspace = true
 serde.workspace = true
