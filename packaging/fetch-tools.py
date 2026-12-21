@@ -66,7 +66,12 @@ def extract(archive: Path, out: Path) -> None:
     elif name.endswith(".dmg"):
         mount = out / "_mnt"
         mount.mkdir()
-        subprocess.run(["hdiutil", "attach", "-nobrowse", "-mountpoint", str(mount), str(archive)], check=True)
+        # Alcune immagini mostrano una licenza da accettare: rispondiamo "Y".
+        subprocess.run(
+            ["hdiutil", "attach", "-nobrowse", "-noautoopen", "-mountpoint", str(mount), str(archive)],
+            input=b"Y\n",
+            check=True,
+        )
         try:
             shutil.copytree(mount, out / "dmg", symlinks=True)
         finally:

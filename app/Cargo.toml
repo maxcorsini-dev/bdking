@@ -26,6 +26,7 @@ description = "Ricompressione di Blu-ray e DVD in chiaro verso BD-25, BD-9, BD-5
 licenseFile = "../LICENSE"
 before-packaging-command = "cargo build --release -p bdking"
 out-dir = "../target/installers"
+icons = ["icons/32x32.png", "icons/64x64.png", "icons/128x128.png", "icons/256x256.png", "icons/512x512.png", "icons/icon.ico"]
 resources = [
   { src = "../packaging/tools-cache/current", target = "tools" },
   "../THIRD_PARTY.md",

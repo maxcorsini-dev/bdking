@@ -15,7 +15,8 @@ binaries = ["ffmpeg", "ffprobe"]
 required = true
 windows = { github = "BtbN/FFmpeg-Builds", tag = "latest", asset = 'ffmpeg-master-latest-win64-gpl\.zip$' }
 linux = { github = "BtbN/FFmpeg-Builds", tag = "latest", asset = 'ffmpeg-master-latest-linux64-gpl\.tar\.xz$' }
-macos = { urls = ["https://evermeet.cx/ffmpeg/getrelease/zip", "https://evermeet.cx/ffmpeg/getrelease/ffprobe/zip"] }
+# Build per Apple Silicon di Martin Riedl (GPL, con libx264/libx265).
+macos = { urls = ["https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip", "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffprobe.zip"] }
 
 [mkvtoolnix]
 license = "GPL-2.0"
