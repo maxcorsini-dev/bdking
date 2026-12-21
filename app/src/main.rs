@@ -786,7 +786,10 @@ fn disc_name(root: &Path) -> String {
 
 /// Cartella del disco: quella che contiene BDMV.
 fn disc_folder(root: &Path) -> &Path {
-    if root.file_name().is_some_and(|n| n.eq_ignore_ascii_case("BDMV")) {
+    if root
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("BDMV"))
+    {
         root.parent().unwrap_or(root)
     } else {
         root
