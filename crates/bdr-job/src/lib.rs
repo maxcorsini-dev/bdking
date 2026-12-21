@@ -1,0 +1,667 @@
+//! Lavori di bdking: dalla scelta delle tracce ai comandi da eseguire.
+//!
+//! Due strade:
+//! - **copia diretta** (remux): le tracce tenute vengono rimesse in una nuova
+//!   struttura Blu-ray con tsMuxeR, senza perdita di qualità;
+//! - **ricodifica**: il video viene ricodificato con x265 (UHD, HDR10) o x264
+//!   (1080p) tramite FFmpeg al bitrate calcolato, poi rimesso insieme alle
+//!   tracce audio e sottotitoli.
+//!
+//! Le opzioni degli encoder sono un punto di partenza: la fase 0 del piano le
+//! confronterà con quelle usate da BD-Rebuilder.
+
+pub mod hdr;
+pub mod runner;
+
+use std::path::{Path, PathBuf};
+
+use bdr_tools::Tool;
+use serde::{Deserialize, Serialize};
+
+pub use hdr::HdrMeta;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VideoCodec {
+    Avc,
+    Hevc,
+    Vc1,
+    Mpeg2,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoTrack {
+    pub pid: u16,
+    pub codec: VideoCodec,
+    /// Ad esempio "23.976"; serve a tsMuxeR per gli stream elementari.
+    pub fps: Option<String>,
+    pub uhd: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioCodec {
+    Ac3,
+    Eac3,
+    TrueHd,
+    Dts,
+    DtsHd,
+    Lpcm,
+    Other,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioTrack {
+    pub pid: u16,
+    pub codec: AudioCodec,
+    pub language: Option<String>,
+    /// Se impostato, converte in Dolby Digital a questo bitrate (kbit/s).
+    pub convert_to_ac3_kbps: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubtitleTrack {
+    pub pid: u16,
+    pub language: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Encoder {
+    X265,
+    X264,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Reencode {
+    pub encoder: Encoder,
+    pub video_kbps: u32,
+    pub two_pass: bool,
+    /// Preset di x264/x265: "medium", "slow", "slower"...
+    pub preset: String,
+    pub hdr: Option<HdrMeta>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Output {
+    /// Cartella con `BDMV/` e `CERTIFICATE/`, pronta da masterizzare.
+    BdmvFolder,
+    /// Immagine ISO masterizzabile (scritta direttamente da tsMuxeR).
+    Iso,
+    /// File Matroska unico.
+    Mkv,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobSpec {
+    /// File `.m2ts` del titolo, nell'ordine di riproduzione.
+    pub files: Vec<PathBuf>,
+    pub duration_secs: f64,
+    pub chapters_secs: Vec<f64>,
+    pub video: VideoTrack,
+    /// Altri flussi video da tenere nella copia diretta (es. layer Dolby Vision).
+    pub extra_video_pids: Vec<u16>,
+    pub audio: Vec<AudioTrack>,
+    pub subtitles: Vec<SubtitleTrack>,
+    pub reencode: Option<Reencode>,
+    pub output: Output,
+    /// Cartella di destinazione, oppure file `.iso`/`.mkv`.
+    pub out_path: PathBuf,
+    /// Cartella per i file temporanei.
+    pub work_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub enum ProgressKind {
+    /// FFmpeg con `-progress pipe:1`: avanzamento dai tempi `out_time_us`.
+    Ffmpeg {
+        duration_secs: f64,
+    },
+    /// tsMuxeR stampa righe come `42.1% complete`.
+    TsMuxer,
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Step {
+    pub label: String,
+    pub tool: Tool,
+    pub args: Vec<String>,
+    pub progress: ProgressKind,
+    /// Peso relativo nella barra di avanzamento complessiva.
+    pub weight: f64,
+    /// File da scrivere prima di eseguire il passo (es. il `.meta` di tsMuxeR).
+    pub write_file: Option<(PathBuf, String)>,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq)]
+pub enum BuildError {
+    #[error("nessun file sorgente")]
+    NoFiles,
+    #[error("la ricodifica di questo formato video non è ancora supportata per l'uscita MKV")]
+    Unsupported,
+}
+
+fn s(x: impl Into<String>) -> String {
+    x.into()
+}
+
+fn path_str(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+/// Ingresso FFmpeg che concatena i file del titolo (protocollo `concat:`).
+pub fn ffmpeg_input(files: &[PathBuf]) -> String {
+    if files.len() == 1 {
+        return path_str(&files[0]);
+    }
+    let joined: Vec<String> = files.iter().map(|f| path_str(f)).collect();
+    format!("concat:{}", joined.join("|"))
+}
+
+fn ffmpeg_common(input: &str) -> Vec<String> {
+    vec![
+        s("-hide_banner"),
+        s("-nostats"),
+        s("-y"),
+        s("-progress"),
+        s("pipe:1"),
+        s("-i"),
+        s(input),
+    ]
+}
+
+fn pid_map(pid: u16) -> String {
+    format!("0:i:{pid:#x}")
+}
+
+pub fn video_es_path(spec: &JobSpec) -> PathBuf {
+    let ext = match spec.reencode.as_ref().map(|r| r.encoder) {
+        Some(Encoder::X264) => "264",
+        _ => "hevc",
+    };
+    spec.work_dir.join(format!("video.{ext}"))
+}
+
+pub fn audio_es_path(spec: &JobSpec, pid: u16) -> PathBuf {
+    spec.work_dir.join(format!("audio_{pid:04x}.ac3"))
+}
+
+/// Opzioni dell'encoder per un flusso conforme allo standard Blu-ray.
+pub fn encoder_params(
+    r: &Reencode,
+    video: &VideoTrack,
+    pass: Option<(u8, &Path)>,
+) -> (String, String) {
+    let fps = video
+        .fps
+        .as_deref()
+        .and_then(|f| f.parse::<f64>().ok())
+        .unwrap_or(24.0);
+    let keyint = fps.round() as u32;
+    let mut p: Vec<String> = Vec::new();
+    match r.encoder {
+        Encoder::X265 => {
+            if video.uhd {
+                p.push(s("uhd-bd=1"));
+            }
+            p.extend([
+                format!("keyint={keyint}"),
+                s("min-keyint=1"),
+                format!(
+                    "vbv-maxrate={}",
+                    (r.video_kbps * 2).clamp(r.video_kbps, 100_000)
+                ),
+                format!("vbv-bufsize={}", 75_000.min(r.video_kbps * 2)),
+                s("repeat-headers=1"),
+                s("aud=1"),
+                s("hrd=1"),
+            ]);
+            if let Some(h) = &r.hdr {
+                p.extend([
+                    s("hdr10=1"),
+                    s("hdr10-opt=1"),
+                    s("colorprim=bt2020"),
+                    s("transfer=smpte2084"),
+                    s("colormatrix=bt2020nc"),
+                ]);
+                if let Some(md) = &h.master_display {
+                    p.push(format!("master-display={md}"));
+                }
+                if let Some(cll) = &h.max_cll {
+                    p.push(format!("max-cll={cll}"));
+                }
+            }
+        }
+        Encoder::X264 => {
+            p.extend([
+                s("bluray-compat=1"),
+                s("level=4.1"),
+                format!("keyint={keyint}"),
+                s("open-gop=1"),
+                s("slices=4"),
+                s("b-pyramid=strict"),
+                s("nal-hrd=vbr"),
+                s("aud=1"),
+                format!("vbv-maxrate={}", 40_000.min(r.video_kbps * 2)),
+                s("vbv-bufsize=30000"),
+                s("colorprim=bt709"),
+                s("transfer=bt709"),
+                s("colormatrix=bt709"),
+            ]);
+        }
+    }
+    if let Some((n, stats)) = pass {
+        p.push(format!("pass={n}"));
+        p.push(format!("stats={}", path_str(stats).replace(':', "\\:")));
+    }
+    let key = match r.encoder {
+        Encoder::X265 => "-x265-params",
+        Encoder::X264 => "-x264-params",
+    };
+    (s(key), p.join(":"))
+}
+
+fn tsmuxer_codec_video(c: VideoCodec) -> &'static str {
+    match c {
+        VideoCodec::Avc => "V_MPEG4/ISO/AVC",
+        VideoCodec::Hevc => "V_MPEGH/ISO/HEVC",
+        VideoCodec::Vc1 => "V_MS/VFW/WVC1",
+        VideoCodec::Mpeg2 => "V_MPEG-2",
+    }
+}
+
+fn tsmuxer_codec_audio(c: AudioCodec) -> &'static str {
+    match c {
+        AudioCodec::Ac3 | AudioCodec::Eac3 | AudioCodec::TrueHd => "A_AC3",
+        AudioCodec::Dts | AudioCodec::DtsHd => "A_DTS",
+        AudioCodec::Lpcm => "A_LPCM",
+        AudioCodec::Other => "A_AC3",
+    }
+}
+
+fn fmt_time(secs: f64) -> String {
+    let ms = (secs * 1000.0).round() as u64;
+    format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        ms / 3_600_000,
+        (ms / 60_000) % 60,
+        (ms / 1000) % 60,
+        ms % 1000
+    )
+}
+
+/// Contenuto del file `.meta` che descrive a tsMuxeR cosa mettere nel disco.
+pub fn tsmuxer_meta(spec: &JobSpec) -> String {
+    let sources = spec
+        .files
+        .iter()
+        .map(|f| format!("\"{}\"", path_str(f)))
+        .collect::<Vec<_>>()
+        .join("+");
+    let mut opts = vec![s(
+        "MUXOPT --no-pcr-on-video-pid --new-audio-pes --vbr --vbv-len=500",
+    )];
+    opts.push(s(if spec.video.uhd {
+        "--blu-ray-v3"
+    } else {
+        "--blu-ray"
+    }));
+    if !spec.chapters_secs.is_empty() {
+        let ch: Vec<String> = spec.chapters_secs.iter().map(|c| fmt_time(*c)).collect();
+        opts.push(format!("--custom-chapters={}", ch.join(";")));
+    }
+    let mut lines = vec![opts.join(" ")];
+
+    let codec = tsmuxer_codec_video(match spec.reencode.as_ref().map(|r| r.encoder) {
+        Some(Encoder::X265) => VideoCodec::Hevc,
+        Some(Encoder::X264) => VideoCodec::Avc,
+        None => spec.video.codec,
+    });
+    if spec.reencode.is_some() {
+        let mut l = format!(
+            "{codec}, \"{}\", insertSEI, contSPS",
+            path_str(&video_es_path(spec))
+        );
+        if let Some(fps) = &spec.video.fps {
+            l.push_str(&format!(", fps={fps}"));
+        }
+        lines.push(l);
+    } else {
+        lines.push(format!("{codec}, {sources}, track={}", spec.video.pid));
+        for pid in &spec.extra_video_pids {
+            lines.push(format!("{codec}, {sources}, track={pid}"));
+        }
+    }
+
+    for a in &spec.audio {
+        let lang = a
+            .language
+            .as_deref()
+            .map(|l| format!(", lang={l}"))
+            .unwrap_or_default();
+        if a.convert_to_ac3_kbps.is_some() {
+            lines.push(format!(
+                "A_AC3, \"{}\"{lang}",
+                path_str(&audio_es_path(spec, a.pid))
+            ));
+        } else {
+            lines.push(format!(
+                "{}, {sources}, track={}{lang}",
+                tsmuxer_codec_audio(a.codec),
+                a.pid
+            ));
+        }
+    }
+    for sub in &spec.subtitles {
+        let lang = sub
+            .language
+            .as_deref()
+            .map(|l| format!(", lang={l}"))
+            .unwrap_or_default();
+        lines.push(format!("S_HDMV/PGS, {sources}, track={}{lang}", sub.pid));
+    }
+    lines.join("\n") + "\n"
+}
+
+/// Traduce un lavoro nella sequenza di comandi da eseguire.
+pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
+    if spec.files.is_empty() {
+        return Err(BuildError::NoFiles);
+    }
+    let input = ffmpeg_input(&spec.files);
+    let dur = spec.duration_secs;
+    let mut steps = Vec::new();
+
+    if let Some(r) = &spec.reencode {
+        let out = video_es_path(spec);
+        let format = match r.encoder {
+            Encoder::X265 => "hevc",
+            Encoder::X264 => "h264",
+        };
+        let (lib, pix) = match (r.encoder, r.hdr.is_some() || spec.video.uhd) {
+            (Encoder::X265, true) => ("libx265", "yuv420p10le"),
+            (Encoder::X265, false) => ("libx265", "yuv420p"),
+            (Encoder::X264, _) => ("libx264", "yuv420p"),
+        };
+        let stats = spec.work_dir.join("passlog");
+        let passes: Vec<Option<(u8, &Path)>> = if r.two_pass {
+            vec![Some((1, &stats)), Some((2, &stats))]
+        } else {
+            vec![None]
+        };
+        let n_passes = passes.len();
+        for pass in passes {
+            let mut a = ffmpeg_common(&input);
+            a.extend([
+                s("-map"),
+                pid_map(spec.video.pid),
+                s("-an"),
+                s("-sn"),
+                s("-dn"),
+            ]);
+            a.extend([
+                s("-c:v"),
+                s(lib),
+                s("-preset"),
+                r.preset.clone(),
+                s("-pix_fmt"),
+                s(pix),
+            ]);
+            a.extend([s("-b:v"), format!("{}k", r.video_kbps)]);
+            let (key, params) = encoder_params(r, &spec.video, pass);
+            a.extend([key, params]);
+            let first_of_two = matches!(pass, Some((1, _))) && n_passes == 2;
+            if first_of_two {
+                a.extend([
+                    s("-f"),
+                    s("null"),
+                    s(if cfg!(windows) { "NUL" } else { "/dev/null" }),
+                ]);
+            } else {
+                a.extend([s("-f"), s(format), path_str(&out)]);
+            }
+            let label = match pass {
+                Some((n, _)) => format!("Ricodifica video, passata {n} di 2"),
+                None => s("Ricodifica video"),
+            };
+            steps.push(Step {
+                label,
+                tool: Tool::Ffmpeg,
+                args: a,
+                progress: ProgressKind::Ffmpeg { duration_secs: dur },
+                weight: if first_of_two { 0.6 } else { 1.0 },
+                write_file: None,
+            });
+        }
+    }
+
+    // Nel file MKV l'audio HD entra così com'è: la conversione serve solo al disco.
+    let convert_audio = spec.output != Output::Mkv;
+    for t in spec.audio.iter().filter(|_| convert_audio) {
+        if let Some(kbps) = t.convert_to_ac3_kbps {
+            let mut a = ffmpeg_common(&input);
+            a.extend([s("-map"), pid_map(t.pid), s("-vn"), s("-sn"), s("-dn")]);
+            a.extend([
+                s("-c:a"),
+                s("ac3"),
+                s("-b:a"),
+                format!("{kbps}k"),
+                s("-f"),
+                s("ac3"),
+            ]);
+            a.push(path_str(&audio_es_path(spec, t.pid)));
+            steps.push(Step {
+                label: format!(
+                    "Conversione audio {} in Dolby Digital",
+                    t.language.as_deref().unwrap_or("?")
+                ),
+                tool: Tool::Ffmpeg,
+                args: a,
+                progress: ProgressKind::Ffmpeg { duration_secs: dur },
+                weight: 0.05,
+                write_file: None,
+            });
+        }
+    }
+
+    match spec.output {
+        Output::BdmvFolder | Output::Iso => {
+            let meta_path = spec.work_dir.join("bdking.meta");
+            steps.push(Step {
+                label: s("Creazione della struttura Blu-ray"),
+                tool: Tool::TsMuxer,
+                args: vec![path_str(&meta_path), path_str(&spec.out_path)],
+                progress: ProgressKind::TsMuxer,
+                weight: 0.15,
+                write_file: Some((meta_path, tsmuxer_meta(spec))),
+            });
+        }
+        Output::Mkv => {
+            if spec.reencode.is_some() {
+                return Err(BuildError::Unsupported);
+            }
+            let mut a = ffmpeg_common(&input);
+            a.extend([s("-map"), pid_map(spec.video.pid)]);
+            for t in &spec.audio {
+                a.extend([s("-map"), pid_map(t.pid)]);
+            }
+            for t in &spec.subtitles {
+                a.extend([s("-map"), pid_map(t.pid)]);
+            }
+            a.extend([
+                s("-c"),
+                s("copy"),
+                s("-f"),
+                s("matroska"),
+                path_str(&spec.out_path),
+            ]);
+            steps.push(Step {
+                label: s("Creazione del file MKV"),
+                tool: Tool::Ffmpeg,
+                args: a,
+                progress: ProgressKind::Ffmpeg { duration_secs: dur },
+                weight: 0.15,
+                write_file: None,
+            });
+        }
+    }
+    Ok(steps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(reencode: Option<Reencode>, output: Output) -> JobSpec {
+        JobSpec {
+            files: vec![
+                PathBuf::from("/src/BDMV/STREAM/00001.m2ts"),
+                PathBuf::from("/src/BDMV/STREAM/00002.m2ts"),
+            ],
+            duration_secs: 8400.0,
+            chapters_secs: vec![0.0, 312.5],
+            video: VideoTrack {
+                pid: 0x1011,
+                codec: VideoCodec::Hevc,
+                fps: Some(s("23.976")),
+                uhd: true,
+            },
+            extra_video_pids: vec![0x1015],
+            audio: vec![
+                AudioTrack {
+                    pid: 0x1100,
+                    codec: AudioCodec::TrueHd,
+                    language: Some(s("eng")),
+                    convert_to_ac3_kbps: None,
+                },
+                AudioTrack {
+                    pid: 0x1101,
+                    codec: AudioCodec::DtsHd,
+                    language: Some(s("ita")),
+                    convert_to_ac3_kbps: Some(640),
+                },
+            ],
+            subtitles: vec![SubtitleTrack {
+                pid: 0x1200,
+                language: Some(s("ita")),
+            }],
+            reencode,
+            output,
+            out_path: PathBuf::from("/out/FILM"),
+            work_dir: PathBuf::from("/tmp/work"),
+        }
+    }
+
+    fn x265() -> Reencode {
+        Reencode {
+            encoder: Encoder::X265,
+            video_kbps: 42_000,
+            two_pass: true,
+            preset: s("slow"),
+            hdr: Some(HdrMeta {
+                master_display: Some(s("G(1,2)B(3,4)R(5,6)WP(7,8)L(9,10)")),
+                max_cll: Some(s("1000,400")),
+            }),
+        }
+    }
+
+    #[test]
+    fn remux_meta_keeps_original_streams() {
+        let m = tsmuxer_meta(&spec(None, Output::BdmvFolder));
+        let lines: Vec<&str> = m.lines().collect();
+        assert!(lines[0].starts_with("MUXOPT"));
+        assert!(lines[0].contains("--blu-ray-v3"));
+        assert!(lines[0].contains("--custom-chapters=00:00:00.000;00:05:12.500"));
+        let src = "\"/src/BDMV/STREAM/00001.m2ts\"+\"/src/BDMV/STREAM/00002.m2ts\"";
+        assert_eq!(lines[1], format!("V_MPEGH/ISO/HEVC, {src}, track=4113"));
+        assert_eq!(lines[2], format!("V_MPEGH/ISO/HEVC, {src}, track=4117"));
+        assert_eq!(lines[3], format!("A_AC3, {src}, track=4352, lang=eng"));
+        assert_eq!(lines[4], "A_AC3, \"/tmp/work/audio_1101.ac3\", lang=ita");
+        assert_eq!(lines[5], format!("S_HDMV/PGS, {src}, track=4608, lang=ita"));
+    }
+
+    #[test]
+    fn remux_steps_only_convert_audio_and_mux() {
+        let steps = build_steps(&spec(None, Output::Iso)).unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].tool, Tool::Ffmpeg);
+        assert!(steps[0].args.contains(&s("0:i:0x1101")));
+        assert!(steps[0].args.contains(&s(
+            "concat:/src/BDMV/STREAM/00001.m2ts|/src/BDMV/STREAM/00002.m2ts"
+        )));
+        assert_eq!(steps[1].tool, Tool::TsMuxer);
+        assert!(steps[1].write_file.is_some());
+    }
+
+    #[test]
+    fn reencode_uhd_uses_x265_hdr10_two_pass() {
+        let sp = spec(Some(x265()), Output::BdmvFolder);
+        let steps = build_steps(&sp).unwrap();
+        assert_eq!(steps.len(), 4, "2 passate + audio + mux");
+        let p1 = &steps[0].args;
+        let p2 = &steps[1].args;
+        assert!(p1.contains(&s("null")));
+        assert!(p2.contains(&s("/tmp/work/video.hevc")));
+        assert!(p2.contains(&s("yuv420p10le")));
+        assert!(p2.contains(&s("42000k")));
+        let params = &p2[p2.iter().position(|a| a == "-x265-params").unwrap() + 1];
+        for want in [
+            "uhd-bd=1",
+            "hdr10=1",
+            "transfer=smpte2084",
+            "master-display=G(1,2)",
+            "max-cll=1000,400",
+            "pass=2",
+            "keyint=24",
+        ] {
+            assert!(params.contains(want), "manca {want} in {params}");
+        }
+        let meta = tsmuxer_meta(&sp);
+        assert!(meta.contains(
+            "V_MPEGH/ISO/HEVC, \"/tmp/work/video.hevc\", insertSEI, contSPS, fps=23.976"
+        ));
+        assert!(
+            !meta.contains("track=4113"),
+            "il video originale non va rimesso"
+        );
+        assert!(
+            !meta.contains("track=4117"),
+            "il layer Dolby Vision non vale per il video ricodificato"
+        );
+    }
+
+    #[test]
+    fn x264_for_1080p_is_bluray_compatible() {
+        let mut sp = spec(None, Output::BdmvFolder);
+        sp.video = VideoTrack {
+            pid: 0x1011,
+            codec: VideoCodec::Vc1,
+            fps: Some(s("23.976")),
+            uhd: false,
+        };
+        sp.reencode = Some(Reencode {
+            encoder: Encoder::X264,
+            video_kbps: 18_000,
+            two_pass: false,
+            preset: s("slow"),
+            hdr: None,
+        });
+        let steps = build_steps(&sp).unwrap();
+        let a = &steps[0].args;
+        let params = &a[a.iter().position(|x| x == "-x264-params").unwrap() + 1];
+        assert!(params.contains("bluray-compat=1") && params.contains("level=4.1"));
+        assert!(a.contains(&s("/tmp/work/video.264")));
+        assert!(tsmuxer_meta(&sp).contains("--blu-ray "));
+    }
+
+    #[test]
+    fn mkv_copy_maps_all_kept_pids() {
+        let steps = build_steps(&spec(None, Output::Mkv)).unwrap();
+        let last = steps.last().unwrap();
+        for pid in ["0:i:0x1011", "0:i:0x1100", "0:i:0x1200"] {
+            assert!(last.args.contains(&s(pid)), "{pid}");
+        }
+        assert!(matches!(
+            build_steps(&spec(Some(x265()), Output::Mkv)),
+            Err(BuildError::Unsupported)
+        ));
+    }
+}

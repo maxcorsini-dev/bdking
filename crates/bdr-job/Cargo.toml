@@ -1,0 +1,12 @@
+[package]
+name = "bdr-job"
+description = "Costruzione ed esecuzione dei lavori: copia diretta, ricodifica, mux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bdr-tools = { path = "../bdr-tools" }
+thiserror.workspace = true
+serde.workspace = true
+serde_json = "1"

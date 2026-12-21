@@ -2,7 +2,6 @@ name: CI
 
 on:
   push:
-    branches: [main]
   pull_request:
 
 env:
@@ -27,3 +26,15 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace
+
+  ffmpeg-e2e:
+    # Prova completa con FFmpeg vero (ricodifica x265, audio, MKV, metadati HDR).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Installa FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Test con FFmpeg
+        run: cargo test -p bdr-job --test ffmpeg_e2e -- --ignored

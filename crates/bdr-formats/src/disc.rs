@@ -4,8 +4,10 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use crate::clpi::{ClipInfo, ClipStream};
 use crate::mpls::Playlist;
-use crate::Error;
+use crate::ts::{self, PidSizes, Progress, ScanMode};
+use crate::{Codec, Error};
 
 /// Playlist più corte di questa soglia sono quasi sempre menu, avvisi o trailer.
 pub const MIN_MAIN_TITLE_SECS: f64 = 10.0 * 60.0;
@@ -74,5 +76,91 @@ impl Disc {
             .iter()
             .find(|t| t.playlist.duration_secs() >= MIN_MAIN_TITLE_SECS)
             .or_else(|| self.titles.first())
+    }
+}
+
+/// Risultato della misura di un titolo: byte per PID e stream dichiarati nei CLPI.
+#[derive(Debug, Clone)]
+pub struct TitleAnalysis {
+    pub sizes: PidSizes,
+    /// Tutti gli stream del primo clip, compresi quelli che la playlist non elenca
+    /// (ad esempio il layer di miglioramento Dolby Vision).
+    pub clip_streams: Vec<ClipStream>,
+}
+
+impl TitleAnalysis {
+    /// PID di un secondo flusso video HEVC: sui dischi UHD è di solito il layer
+    /// Dolby Vision (FEL/MEL), che si può togliere tenendo la base HDR10.
+    pub fn extra_video_pids(&self, main_video_pid: Option<u16>) -> Vec<u16> {
+        self.clip_streams
+            .iter()
+            .filter(|s| s.codec == Codec::Hevc && Some(s.pid) != main_video_pid)
+            .map(|s| s.pid)
+            .collect()
+    }
+}
+
+impl Disc {
+    pub fn clip_path(&self, clip: &str) -> PathBuf {
+        self.root.join("STREAM").join(format!("{clip}.m2ts"))
+    }
+
+    pub fn clip_info_path(&self, clip: &str) -> PathBuf {
+        self.root.join("CLIPINF").join(format!("{clip}.clpi"))
+    }
+
+    /// File `.m2ts` di un titolo, nell'ordine di riproduzione.
+    pub fn title_files(&self, title: &Title) -> Vec<PathBuf> {
+        title
+            .playlist
+            .items
+            .iter()
+            .map(|i| self.clip_path(&i.clip))
+            .collect()
+    }
+
+    /// Misura quanto pesa ogni traccia del titolo. Ogni file viene letto una sola
+    /// volta anche se la playlist lo usa più volte.
+    pub fn analyze(
+        &self,
+        title: &Title,
+        mode: ScanMode,
+        progress: &Progress,
+    ) -> Result<TitleAnalysis, Error> {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::Ordering;
+
+        let files = self.title_files(title);
+        let mut unique: Vec<&PathBuf> = files.iter().collect();
+        unique.sort();
+        unique.dedup();
+        let total: u64 = unique
+            .iter()
+            .filter_map(|f| std::fs::metadata(f).ok())
+            .map(|m| ts::planned_read(m.len(), mode))
+            .sum();
+        progress.total.store(total, Ordering::Relaxed);
+        progress.done.store(0, Ordering::Relaxed);
+
+        let mut cache: BTreeMap<&PathBuf, PidSizes> = BTreeMap::new();
+        for f in &unique {
+            cache.insert(f, ts::scan_file(f, mode, progress)?);
+        }
+        let mut sizes = PidSizes::default();
+        for f in &files {
+            sizes.merge(&cache[f]);
+        }
+
+        let clip_streams = title
+            .playlist
+            .items
+            .first()
+            .and_then(|i| ClipInfo::from_file(self.clip_info_path(&i.clip)).ok())
+            .map(|c| c.streams)
+            .unwrap_or_default();
+        Ok(TitleAnalysis {
+            sizes,
+            clip_streams,
+        })
     }
 }

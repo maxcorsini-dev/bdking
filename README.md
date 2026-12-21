@@ -18,23 +18,26 @@ in questo senso verranno chiuse.
 
 ## Stato
 
-Fase 1 iniziale:
-
 - [x] Lettura di playlist (MPLS) e clip (CLPI), scelta del titolo principale
-- [x] Selezione di tracce audio e sottotitoli
-- [x] Calcolo del bitrate per BD-25, BD-9, BD-5, BD-50
-- [x] Ricerca degli strumenti inclusi nell'installer
-- [ ] Codifica con x264/x265 tramite FFmpeg
-- [ ] Mux verso BDMV (tsMuxeR) e MKV (mkvmerge)
-- [ ] Encoder GPU, coda di lavori, conversione audio HD (fase 2)
+- [x] UHD 4K (HEVC, HDR10, layer Dolby Vision riconosciuto come secondo flusso video)
+- [x] Misura dello spazio di ogni traccia leggendo i file M2TS (stima rapida o precisa)
+- [x] Barra grafica "entra / non entra" e verdetto: copia diretta o ricodifica
+- [x] Suggerimenti: tenere solo italiano + lingua originale, convertire l'audio HD
+- [x] Copia diretta verso BDMV o ISO (tsMuxeR, anche UHD) e MKV (FFmpeg)
+- [x] Ricodifica video: x265 10 bit con HDR10 per UHD, x264 compatibile Blu-ray per 1080p
+- [x] Esecuzione dei lavori con avanzamento, registro e annullamento
+- [ ] Prova su dischi reali (fase 0) e taratura delle opzioni degli encoder
+- [ ] Encoder GPU (NVEncC, QSVEncC, VCEEncC), coda di lavori (fase 2)
+- [ ] Menu e backup completo del disco (fase 3)
 
 ## Struttura
 
 | Cartella | Contenuto |
 | --- | --- |
-| `crates/bdr-formats` | Parser MPLS, CLPI e analisi della cartella BDMV |
-| `crates/bdr-plan` | Calcolo del bitrate per un supporto di dimensione fissa |
+| `crates/bdr-formats` | Parser MPLS, CLPI, misura per traccia dei file M2TS, analisi della cartella BDMV |
+| `crates/bdr-plan` | Calcolo "entra o no" e del bitrate per un supporto di dimensione fissa |
 | `crates/bdr-tools` | Ricerca degli strumenti esterni inclusi |
+| `crates/bdr-job` | Comandi di copia diretta, ricodifica e mux, esecuzione con avanzamento |
 | `app` | Interfaccia grafica egui |
 | `packaging` | Elenco strumenti e script che li scarica per l'installer |
 

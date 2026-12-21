@@ -9,6 +9,7 @@ mod reader;
 pub mod clpi;
 pub mod disc;
 pub mod mpls;
+pub mod ts;
 
 use serde::Serialize;
 
@@ -24,6 +25,8 @@ pub enum Error {
         expected: &'static str,
         found: String,
     },
+    #[error("operazione annullata")]
+    Cancelled,
     #[error("errore di I/O: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -139,4 +142,32 @@ impl Codec {
 /// Converte un tempo a 45 kHz in secondi.
 pub fn ticks_to_secs(ticks: u64) -> f64 {
     ticks as f64 / TICKS_PER_SECOND as f64
+}
+
+/// Risoluzione dichiarata nel campo `video_format`.
+pub fn video_format_name(format: u8) -> &'static str {
+    match format {
+        1 => "480i",
+        2 => "576i",
+        3 => "480p",
+        4 => "1080i",
+        5 => "720p",
+        6 => "1080p",
+        7 => "576p",
+        8 => "2160p",
+        _ => "?",
+    }
+}
+
+/// Fotogrammi al secondo dal campo `frame_rate`, come stringa per tsMuxeR.
+pub fn frame_rate_str(rate: u8) -> Option<&'static str> {
+    Some(match rate {
+        1 => "23.976",
+        2 => "24",
+        3 => "25",
+        4 => "29.97",
+        6 => "50",
+        7 => "59.94",
+        _ => return None,
+    })
 }

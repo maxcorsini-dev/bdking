@@ -1,0 +1,296 @@
+//! Esecuzione dei passi di un lavoro in un thread separato, con avanzamento,
+//! registro e annullamento condivisi con l'interfaccia.
+
+use std::io::Read;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use crate::{ProgressKind, Step};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    Running,
+    Done,
+    Cancelled,
+    Failed(String),
+}
+
+#[derive(Debug)]
+pub struct JobState {
+    pub cancel: AtomicBool,
+    inner: Mutex<Inner>,
+}
+
+#[derive(Debug)]
+struct Inner {
+    step_index: usize,
+    step_label: String,
+    /// Avanzamento del passo corrente, da 0 a 1.
+    step_fraction: f64,
+    weights: Vec<f64>,
+    log: Vec<String>,
+    outcome: Outcome,
+}
+
+#[derive(Debug, Clone)]
+pub struct Snapshot {
+    pub step_index: usize,
+    pub step_count: usize,
+    pub step_label: String,
+    pub step_fraction: f64,
+    /// Avanzamento complessivo pesato, da 0 a 1.
+    pub overall: f64,
+    pub outcome: Outcome,
+}
+
+impl JobState {
+    fn new(weights: Vec<f64>) -> Self {
+        Self {
+            cancel: AtomicBool::new(false),
+            inner: Mutex::new(Inner {
+                step_index: 0,
+                step_label: String::new(),
+                step_fraction: 0.0,
+                weights,
+                log: Vec::new(),
+                outcome: Outcome::Running,
+            }),
+        }
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let i = self.inner.lock().unwrap();
+        let total: f64 = i.weights.iter().sum::<f64>().max(f64::EPSILON);
+        let done: f64 = i.weights.iter().take(i.step_index).sum();
+        let current = i.weights.get(i.step_index).copied().unwrap_or(0.0) * i.step_fraction;
+        let overall = if i.outcome == Outcome::Done {
+            1.0
+        } else {
+            ((done + current) / total).min(1.0)
+        };
+        Snapshot {
+            step_index: i.step_index,
+            step_count: i.weights.len(),
+            step_label: i.step_label.clone(),
+            step_fraction: i.step_fraction,
+            overall,
+            outcome: i.outcome.clone(),
+        }
+    }
+
+    /// Ultime righe del registro.
+    pub fn log_tail(&self, n: usize) -> Vec<String> {
+        let i = self.inner.lock().unwrap();
+        i.log.iter().rev().take(n).rev().cloned().collect()
+    }
+
+    fn log(&self, line: impl Into<String>) {
+        let mut i = self.inner.lock().unwrap();
+        i.log.push(line.into());
+        let len = i.log.len();
+        if len > 5000 {
+            i.log.drain(0..len - 5000);
+        }
+    }
+
+    fn set_fraction(&self, f: f64) {
+        self.inner.lock().unwrap().step_fraction = f.clamp(0.0, 1.0);
+    }
+}
+
+/// Interpreta una riga di uscita e restituisce l'avanzamento del passo, se presente.
+pub fn parse_progress(kind: &ProgressKind, line: &str) -> Option<f64> {
+    match kind {
+        ProgressKind::Ffmpeg { duration_secs } if *duration_secs > 0.0 => {
+            let us: f64 = line.strip_prefix("out_time_us=")?.trim().parse().ok()?;
+            Some(us / 1e6 / duration_secs)
+        }
+        ProgressKind::TsMuxer => {
+            let pct = line.trim().strip_suffix("% complete")?;
+            Some(pct.trim().parse::<f64>().ok()? / 100.0)
+        }
+        _ => None,
+    }
+}
+
+/// Avvia i passi in un thread. Ogni passo trova il proprio programma con `bdr_tools`.
+pub fn spawn(steps: Vec<Step>) -> Arc<JobState> {
+    let state = Arc::new(JobState::new(steps.iter().map(|s| s.weight).collect()));
+    let st = Arc::clone(&state);
+    thread::spawn(move || {
+        let outcome = run_all(&steps, &st);
+        st.log(match &outcome {
+            Outcome::Done => "Lavoro completato.".to_string(),
+            Outcome::Cancelled => "Lavoro annullato.".to_string(),
+            Outcome::Failed(e) => format!("Errore: {e}"),
+            Outcome::Running => String::new(),
+        });
+        st.inner.lock().unwrap().outcome = outcome;
+    });
+    state
+}
+
+fn run_all(steps: &[Step], st: &Arc<JobState>) -> Outcome {
+    for (idx, step) in steps.iter().enumerate() {
+        if st.cancel.load(Ordering::Relaxed) {
+            return Outcome::Cancelled;
+        }
+        {
+            let mut i = st.inner.lock().unwrap();
+            i.step_index = idx;
+            i.step_label = step.label.clone();
+            i.step_fraction = 0.0;
+        }
+        if let Some((path, content)) = &step.write_file {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if let Err(e) = std::fs::write(path, content) {
+                return Outcome::Failed(format!("impossibile scrivere {}: {e}", path.display()));
+            }
+        }
+        let Some(program) = bdr_tools::find(step.tool) else {
+            return Outcome::Failed(format!(
+                "{} non trovato: reinstallare bdking",
+                step.tool.binary()
+            ));
+        };
+        st.log(format!("> {} {}", program.display(), step.args.join(" ")));
+        let child = Command::new(&program)
+            .args(&step.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        let mut child = match child {
+            Ok(c) => c,
+            Err(e) => {
+                return Outcome::Failed(format!("avvio di {} fallito: {e}", program.display()))
+            }
+        };
+        match wait_with_progress(&mut child, step, st) {
+            Ok(true) => st.set_fraction(1.0),
+            Ok(false) => return Outcome::Cancelled,
+            Err(e) => return Outcome::Failed(e),
+        }
+    }
+    Outcome::Done
+}
+
+/// Legge stdout e stderr riga per riga (anche separate da `\r`) finché il processo termina.
+fn wait_with_progress(child: &mut Child, step: &Step, st: &Arc<JobState>) -> Result<bool, String> {
+    let readers: Vec<Box<dyn Read + Send>> = [
+        child
+            .stdout
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+        child
+            .stderr
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let handles: Vec<_> = readers
+        .into_iter()
+        .map(|mut r| {
+            let st = Arc::clone(st);
+            let kind = step.progress.clone();
+            thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let mut line = Vec::new();
+                while let Ok(n) = r.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    for &b in &buf[..n] {
+                        if b == b'\n' || b == b'\r' {
+                            handle_line(&st, &kind, &line);
+                            line.clear();
+                        } else {
+                            line.push(b);
+                        }
+                    }
+                }
+                handle_line(&st, &kind, &line);
+            })
+        })
+        .collect();
+
+    loop {
+        if st.cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(false);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                for h in handles {
+                    let _ = h.join();
+                }
+                return if status.success() {
+                    Ok(true)
+                } else {
+                    Err(format!(
+                        "{} terminato con codice {:?}",
+                        step.tool.binary(),
+                        status.code()
+                    ))
+                };
+            }
+            Ok(None) => thread::sleep(std::time::Duration::from_millis(200)),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+fn handle_line(st: &JobState, kind: &ProgressKind, line: &[u8]) {
+    if line.is_empty() {
+        return;
+    }
+    let text = String::from_utf8_lossy(line);
+    if let Some(f) = parse_progress(kind, &text) {
+        st.set_fraction(f);
+        return;
+    }
+    // Le altre righe di -progress (frame=, fps=...) non servono nel registro.
+    if matches!(kind, ProgressKind::Ffmpeg { .. }) && text.contains('=') && !text.contains(' ') {
+        return;
+    }
+    st.log(text.into_owned());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ffmpeg_and_tsmuxer_progress() {
+        let ff = ProgressKind::Ffmpeg {
+            duration_secs: 100.0,
+        };
+        assert_eq!(parse_progress(&ff, "out_time_us=25000000"), Some(0.25));
+        assert_eq!(parse_progress(&ff, "frame=100"), None);
+        assert_eq!(
+            parse_progress(&ProgressKind::TsMuxer, "42.5% complete"),
+            Some(0.425)
+        );
+        assert_eq!(
+            parse_progress(&ProgressKind::TsMuxer, "Processing..."),
+            None
+        );
+    }
+
+    #[test]
+    fn overall_progress_is_weighted() {
+        let st = JobState::new(vec![1.0, 3.0]);
+        st.set_fraction(0.5);
+        assert!((st.snapshot().overall - 0.125).abs() < 1e-9);
+        st.inner.lock().unwrap().step_index = 1;
+        st.set_fraction(0.0);
+        assert!((st.snapshot().overall - 0.25).abs() < 1e-9);
+    }
+}

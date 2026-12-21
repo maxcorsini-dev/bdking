@@ -9,6 +9,7 @@ license.workspace = true
 bdr-formats = { path = "../crates/bdr-formats" }
 bdr-plan = { path = "../crates/bdr-plan" }
 bdr-tools = { path = "../crates/bdr-tools" }
+bdr-job = { path = "../crates/bdr-job" }
 eframe = "0.31"
 rfd = "0.15"
 

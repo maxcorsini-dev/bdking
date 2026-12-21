@@ -3,6 +3,8 @@
 //! I coefficienti di overhead sono stime iniziali: la fase 0 del piano li
 //! confronterà con i risultati reali di BD-Rebuilder e li correggerà.
 
+pub mod fit;
+
 use serde::{Deserialize, Serialize};
 
 /// Supporti di destinazione. Le capacità sono quelle nominali in byte.

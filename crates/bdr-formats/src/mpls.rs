@@ -37,6 +37,27 @@ pub struct Stream {
     pub codec: Codec,
     /// Codice lingua ISO 639-2 ("ita", "eng"...), assente per il video.
     pub language: Option<String>,
+    /// Solo video: risoluzione (vedi [`crate::video_format_name`]).
+    pub video_format: Option<u8>,
+    /// Solo video: codice della frequenza dei fotogrammi (vedi [`crate::frame_rate_str`]).
+    pub frame_rate: Option<u8>,
+    /// Solo video HEVC dei dischi UHD: 0 SDR, 1 HDR10, 2 Dolby Vision.
+    pub dynamic_range: Option<u8>,
+}
+
+impl Stream {
+    pub fn is_uhd(&self) -> bool {
+        self.video_format == Some(8)
+    }
+
+    pub fn dynamic_range_name(&self) -> Option<&'static str> {
+        self.dynamic_range.map(|d| match d {
+            0 => "SDR",
+            1 => "HDR10",
+            2 => "Dolby Vision",
+            _ => "HDR",
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -91,6 +112,25 @@ impl Playlist {
 
     pub fn duration_secs(&self) -> f64 {
         ticks_to_secs(self.duration_ticks())
+    }
+
+    /// Inizio dei capitoli in secondi dall'inizio del titolo.
+    pub fn chapter_times_secs(&self) -> Vec<f64> {
+        let mut offsets = Vec::with_capacity(self.items.len());
+        let mut acc = 0u64;
+        for it in &self.items {
+            offsets.push(acc);
+            acc += it.duration_ticks();
+        }
+        self.marks
+            .iter()
+            .filter(|m| m.is_chapter())
+            .filter_map(|m| {
+                let item = self.items.get(m.play_item as usize)?;
+                let rel = u64::from(m.time.saturating_sub(item.in_time));
+                Some(ticks_to_secs(offsets[m.play_item as usize] + rel))
+            })
+            .collect()
     }
 
     pub fn chapters(&self) -> usize {
@@ -203,6 +243,15 @@ fn parse_stream(r: &mut Reader<'_>) -> Result<Stream, Error> {
     let attr_len = r.u8()? as usize;
     let attr_start = r.pos();
     let codec = Codec::from_coding_type(r.u8()?);
+    let (mut video_format, mut frame_rate, mut dynamic_range) = (None, None, None);
+    if codec.is_video() && attr_len >= 2 {
+        let b = r.u8()?;
+        video_format = Some(b >> 4);
+        frame_rate = Some(b & 0x0f);
+        if codec == Codec::Hevc && attr_len >= 3 {
+            dynamic_range = Some(r.u8()? >> 4);
+        }
+    }
     let language = if codec.is_audio() {
         r.skip(1)?; // formato + frequenza
         Some(r.ascii(3)?)
@@ -222,6 +271,9 @@ fn parse_stream(r: &mut Reader<'_>) -> Result<Stream, Error> {
         pid,
         codec,
         language,
+        video_format,
+        frame_rate,
+        dynamic_range,
     })
 }
 
