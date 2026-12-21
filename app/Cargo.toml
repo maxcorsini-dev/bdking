@@ -14,6 +14,8 @@ bdr-tools = { path = "../crates/bdr-tools" }
 bdr-job = { path = "../crates/bdr-job" }
 eframe = "0.31"
 rfd = "0.15"
+serde.workspace = true
+serde_json = "1"
 
 # Installer: `cargo packager --release` dopo aver eseguito
 # `python packaging/fetch-tools.py --platform <os>` e copiato il risultato in

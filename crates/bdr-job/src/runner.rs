@@ -80,6 +80,11 @@ impl JobState {
         }
     }
 
+    /// Tutto il registro, per salvarlo su file.
+    pub fn log_all(&self) -> Vec<String> {
+        self.inner.lock().unwrap().log.clone()
+    }
+
     /// Ultime righe del registro.
     pub fn log_tail(&self, n: usize) -> Vec<String> {
         let i = self.inner.lock().unwrap();
@@ -107,6 +112,11 @@ pub fn parse_progress(kind: &ProgressKind, line: &str) -> Option<f64> {
             let us: f64 = line.strip_prefix("out_time_us=")?.trim().parse().ok()?;
             Some(us / 1e6 / duration_secs)
         }
+        ProgressKind::Percent => {
+            let rest = line.trim_start().strip_prefix('[')?;
+            let pct = rest.split_once("%]")?.0;
+            Some(pct.trim().parse::<f64>().ok()? / 100.0)
+        }
         ProgressKind::TsMuxer => {
             let pct = line.trim().strip_suffix("% complete")?;
             Some(pct.trim().parse::<f64>().ok()? / 100.0)
@@ -115,12 +125,27 @@ pub fn parse_progress(kind: &ProgressKind, line: &str) -> Option<f64> {
     }
 }
 
-/// Avvia i passi in un thread. Ogni passo trova il proprio programma con `bdr_tools`.
+/// Priorità dei programmi avviati.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum Priority {
+    /// Bassa: il computer resta usabile durante la ricodifica.
+    #[default]
+    Idle,
+    Normal,
+    High,
+}
+
+/// Avvia i passi in un thread con priorità bassa.
 pub fn spawn(steps: Vec<Step>) -> Arc<JobState> {
+    spawn_with(steps, Priority::Idle)
+}
+
+/// Avvia i passi in un thread. Ogni passo trova il proprio programma con `bdr_tools`.
+pub fn spawn_with(steps: Vec<Step>, priority: Priority) -> Arc<JobState> {
     let state = Arc::new(JobState::new(steps.iter().map(|s| s.weight).collect()));
     let st = Arc::clone(&state);
     thread::spawn(move || {
-        let outcome = run_all(&steps, &st);
+        let outcome = run_all(&steps, &st, priority);
         st.log(match &outcome {
             Outcome::Done => "Lavoro completato.".to_string(),
             Outcome::Cancelled => "Lavoro annullato.".to_string(),
@@ -132,7 +157,7 @@ pub fn spawn(steps: Vec<Step>) -> Arc<JobState> {
     state
 }
 
-fn run_all(steps: &[Step], st: &Arc<JobState>) -> Outcome {
+fn run_all(steps: &[Step], st: &Arc<JobState>, priority: Priority) -> Outcome {
     for (idx, step) in steps.iter().enumerate() {
         if st.cancel.load(Ordering::Relaxed) {
             return Outcome::Cancelled;
@@ -158,12 +183,39 @@ fn run_all(steps: &[Step], st: &Arc<JobState>) -> Outcome {
             ));
         };
         st.log(format!("> {} {}", program.display(), step.args.join(" ")));
-        let child = Command::new(&program)
-            .args(&step.args)
+        let mut cmd = Command::new(&program);
+        cmd.args(&step.args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn();
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let class: u32 = match priority {
+                Priority::Idle => 0x0000_0040,
+                Priority::Normal => 0x0000_0020,
+                Priority::High => 0x0000_0080,
+            };
+            cmd.creation_flags(CREATE_NO_WINDOW | class);
+        }
+        let child = cmd.spawn();
+        #[cfg(unix)]
+        if let Ok(c) = &child {
+            // Su Linux e macOS la priorità si cambia con `renice` dopo l'avvio.
+            let nice = match priority {
+                Priority::Idle => Some("19"),
+                Priority::Normal => None,
+                Priority::High => Some("-5"),
+            };
+            if let Some(n) = nice {
+                let _ = Command::new("renice")
+                    .args(["-n", n, "-p", &c.id().to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
         let mut child = match child {
             Ok(c) => c,
             Err(e) => {
@@ -282,6 +334,19 @@ mod tests {
             parse_progress(&ProgressKind::TsMuxer, "Processing..."),
             None
         );
+    }
+
+    #[test]
+    fn parses_rigaya_progress() {
+        let k = ProgressKind::Percent;
+        assert_eq!(
+            parse_progress(
+                &k,
+                "[25.0%] 3000 frames: 95.2 fps, 41000 kb/s, remain 0:10:00"
+            ),
+            Some(0.25)
+        );
+        assert_eq!(parse_progress(&k, "NVEncC (x64) 8.0"), None);
     }
 
     #[test]

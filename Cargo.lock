@@ -453,6 +453,8 @@ dependencies = [
  "bdr-tools",
  "eframe",
  "rfd",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

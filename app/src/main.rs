@@ -3,12 +3,16 @@
 //! Flusso: apri una cartella Blu-ray in chiaro, scegli il titolo, bdking misura
 //! quanto pesa ogni traccia e mostra con una barra se il risultato entra nel
 //! supporto scelto con una copia diretta o se serve ricodificare il video.
+//! I lavori passano da una coda, così se ne possono preparare più di uno.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod panels;
+mod settings;
 mod space_bar;
+mod system;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
@@ -17,23 +21,24 @@ use bdr_formats::ts::{Progress, ScanMode};
 use bdr_formats::Codec;
 use bdr_job::runner::{JobState, Outcome};
 use bdr_job::{
-    AudioCodec, AudioTrack, Encoder, JobSpec, Output, Reencode, SubtitleTrack, VideoCodec,
+    AudioCodec, AudioTrack, Encoder, JobSpec, Output, Reencode, Step, SubtitleTrack, VideoCodec,
     VideoTrack,
 };
 use bdr_plan::fit::{fit, keep_only_languages, FitInput, FitReport, Track, TrackKind, Verdict};
 use bdr_plan::Target;
 use bdr_tools::{Found, Tool};
 use eframe::egui;
+use settings::{EncoderChoice, Project, Settings, TrackChoice};
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("bdking")
-            .with_inner_size([1100.0, 780.0])
-            .with_min_inner_size([800.0, 560.0]),
+            .with_inner_size([1150.0, 820.0])
+            .with_min_inner_size([860.0, 600.0]),
         ..Default::default()
     };
-    // `bdking <cartella>` apre subito un disco.
+    // `bdking <cartella>` apre subito un disco, `bdking <file.bdking>` un progetto.
     let start = std::env::args_os().nth(1).map(PathBuf::from);
     eframe::run_native(
         "bdking",
@@ -41,7 +46,11 @@ fn main() -> eframe::Result {
         Box::new(move |_cc| {
             let mut app = App::new();
             if let Some(p) = start {
-                app.open(p);
+                if p.extension().is_some_and(|e| e == "bdking") {
+                    app.open_project(&p);
+                } else {
+                    app.open(p);
+                }
             }
             Ok(Box::new(app))
         }),
@@ -63,50 +72,101 @@ struct Analysis {
     mode: ScanMode,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Disc,
+    Log,
+    Queue,
+}
+
+#[derive(Clone, PartialEq)]
+enum QueueStatus {
+    Waiting,
+    Running,
+    Done,
+    Cancelled,
+    Failed(String),
+}
+
+/// Un lavoro pronto nella coda.
+struct QueueItem {
+    name: String,
+    detail: String,
+    steps: Vec<Step>,
+    work_dir: PathBuf,
+    out_path: PathBuf,
+    status: QueueStatus,
+}
+
 struct App {
     tools: Vec<Found>,
     disc: Option<Disc>,
     error: Option<String>,
+    notice: Option<String>,
     selected_title: usize,
     tracks: Vec<UiTrack>,
     analysis: Option<Analysis>,
     measured: Option<(TitleAnalysis, ScanMode)>,
-    target: Target,
-    custom_gb: f64,
-    reserve_percent: f64,
-    output: Output,
-    preset: String,
-    two_pass: bool,
-    job: Option<Arc<JobState>>,
-    job_work_dir: Option<PathBuf>,
+    /// Scelte del progetto aperto, da applicare quando arrivano le tracce.
+    pending_choices: Option<Vec<TrackChoice>>,
+    settings: Settings,
+    saved_settings: Settings,
+    /// Copia delle impostazioni mentre la finestra Impostazioni è aperta.
+    settings_draft: Option<Settings>,
     show_all_titles: bool,
+    show_about: bool,
+    show_guide: bool,
+    tab: Tab,
+    queue: Vec<QueueItem>,
+    running: Option<usize>,
+    run_queue: bool,
+    /// Almeno un lavoro è finito dall'ultimo avvio della coda.
+    ran_any: bool,
+    job: Option<Arc<JobState>>,
+    shutdown_after: bool,
+    log: Vec<String>,
 }
-
-const PRESETS_X26X: [&str; 4] = ["medium", "slow", "slower", "veryslow"];
 
 impl App {
     fn new() -> Self {
+        let settings = Settings::load();
         Self {
             tools: bdr_tools::inventory(),
             disc: None,
             error: None,
+            notice: None,
             selected_title: 0,
             tracks: Vec::new(),
             analysis: None,
             measured: None,
-            target: Target::Bd50,
-            custom_gb: 50.0,
-            reserve_percent: 1.5,
-            output: Output::Iso,
-            preset: "slow".into(),
-            two_pass: true,
-            job: None,
-            job_work_dir: None,
+            pending_choices: None,
+            saved_settings: settings.clone(),
+            settings,
+            settings_draft: None,
             show_all_titles: false,
+            show_about: false,
+            show_guide: false,
+            tab: Tab::Disc,
+            queue: Vec::new(),
+            running: None,
+            run_queue: false,
+            ran_any: false,
+            job: None,
+            shutdown_after: false,
+            log: Vec::new(),
         }
     }
 
     fn open(&mut self, path: PathBuf) {
+        // Accetta sia la cartella del disco sia la cartella BDMV.
+        let path = if path
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("BDMV"))
+        {
+            path.parent().map(Path::to_path_buf).unwrap_or(path)
+        } else {
+            path
+        };
         match Disc::open(&path) {
             Ok(disc) if disc.titles.is_empty() => {
                 self.error = Some(format!("Nessuna playlist trovata in {}", path.display()));
@@ -119,17 +179,11 @@ impl App {
                     .iter()
                     .position(|t| Some(&t.name) == main.as_ref())
                     .unwrap_or(0);
-                // Un disco UHD si porta di solito su BD-50, un 1080p su BD-25.
-                let uhd = disc
-                    .titles
-                    .get(self.selected_title)
-                    .and_then(|t| t.playlist.streams())
-                    .and_then(|s| s.video.first())
-                    .is_some_and(|v| v.is_uhd());
-                self.target = if uhd { Target::Bd50 } else { Target::Bd25 };
                 self.disc = Some(disc);
                 self.error = None;
+                self.notice = None;
                 self.tracks.clear();
+                self.tab = Tab::Disc;
                 self.select_title(self.selected_title);
             }
             Err(e) => {
@@ -151,6 +205,13 @@ impl App {
         self.disc.as_ref()?.titles.get(self.selected_title)
     }
 
+    fn target(&self) -> Target {
+        match self.settings.target {
+            Target::Custom { .. } => self.settings.custom_target(),
+            t => t,
+        }
+    }
+
     /// Crea l'elenco delle tracce dalla playlist; con le misure aggiunge byte,
     /// layer video extra e flussi non elencati.
     fn build_tracks(&mut self, analysis: Option<&TitleAnalysis>) {
@@ -165,6 +226,19 @@ impl App {
                 _ => 0,
             }
         };
+        let s = &self.settings;
+        let audio_langs: Vec<Option<String>> =
+            st.audio.iter().map(|a| a.language.clone()).collect();
+        let sub_langs: Vec<Option<String>> =
+            st.subtitles.iter().map(|a| a.language.clone()).collect();
+        let keep_audio = settings::pick_tracks(
+            &audio_langs,
+            &s.audio_langs,
+            s.keep_original_audio,
+            s.one_audio_per_lang,
+        );
+        let keep_subs = settings::pick_tracks(&sub_langs, &s.sub_langs, false, s.one_sub_per_lang);
+
         let mut out = Vec::new();
         let mut known = Vec::new();
         if let Some(v) = st.video.first() {
@@ -208,12 +282,11 @@ impl App {
                 size(s.pid),
                 Some(s.codec),
             );
-            // Di default: prima traccia (lingua originale) e italiano.
-            tr.track.keep = i == 0 || s.language.as_deref() == Some("ita");
+            tr.track.keep = keep_audio[i];
             out.push(tr);
             known.extend(s.pid);
         }
-        for s in &st.subtitles {
+        for (i, s) in st.subtitles.iter().enumerate() {
             let mut tr = mk(
                 s.pid,
                 TrackKind::Subtitle,
@@ -222,7 +295,7 @@ impl App {
                 size(s.pid),
                 Some(s.codec),
             );
-            tr.track.keep = s.language.as_deref() == Some("ita");
+            tr.track.keep = keep_subs[i];
             out.push(tr);
             known.extend(s.pid);
         }
@@ -269,6 +342,15 @@ impl App {
                 t.track.convert_kbps = old.track.convert_kbps;
             }
         }
+        // Scelte salvate nel progetto.
+        if let Some(choices) = &self.pending_choices {
+            for t in &mut out {
+                if let Some(c) = choices.iter().find(|c| c.pid == t.track.pid) {
+                    t.track.keep = c.keep;
+                    t.track.convert_kbps = c.convert_kbps;
+                }
+            }
+        }
         self.tracks = out;
     }
 
@@ -304,11 +386,32 @@ impl App {
             self.analysis = None;
             match res {
                 Ok(an) => {
+                    let first = self.measured.is_none();
                     self.build_tracks(Some(&an));
+                    self.pending_choices = None;
                     self.measured = Some((an, mode));
+                    if first && self.settings.auto_convert_hd_audio {
+                        self.auto_convert_audio();
+                    }
                 }
                 Err(e) if e.contains("annullata") => {}
                 Err(e) => self.error = Some(format!("Analisi non riuscita: {e}")),
+            }
+        }
+    }
+
+    /// Converte l'audio HD tenuto in Dolby Digital solo se così si evita la ricodifica.
+    fn auto_convert_audio(&mut self) {
+        let Some(input) = self.fit_input() else {
+            return;
+        };
+        if !matches!(fit(&input).verdict, Verdict::NeedsReencode { .. }) {
+            return;
+        }
+        let kbps = self.settings.ac3_kbps;
+        for t in &mut self.tracks {
+            if t.track.keep && t.codec.is_some_and(|c| c.is_hd_audio()) {
+                t.track.convert_kbps = Some(kbps);
             }
         }
     }
@@ -317,8 +420,8 @@ impl App {
         self.measured.as_ref()?;
         let t = self.title()?;
         Some(FitInput {
-            target: self.target,
-            reserve_fraction: self.reserve_percent / 100.0,
+            target: self.target(),
+            reserve_fraction: self.settings.reserve_percent / 100.0,
             duration_secs: t.playlist.duration_secs(),
             tracks: self.tracks.iter().map(|t| t.track.clone()).collect(),
         })
@@ -333,41 +436,234 @@ impl App {
         }
     }
 
-    fn start_job(&mut self, report: &FitReport) {
-        let out_path = match self.output {
-            Output::BdmvFolder => rfd::FileDialog::new()
-                .set_title("Cartella di destinazione")
-                .pick_folder(),
-            Output::Iso => rfd::FileDialog::new()
-                .add_filter("Immagine ISO", &["iso"])
-                .set_file_name("film.iso")
-                .save_file(),
-            Output::Mkv => rfd::FileDialog::new()
-                .add_filter("Matroska", &["mkv"])
-                .set_file_name("film.mkv")
-                .save_file(),
-        };
-        let Some(out_path) = out_path else { return };
-        match self.job_spec(report, out_path) {
-            Some(spec) => match bdr_job::build_steps(&spec) {
-                Ok(steps) => {
-                    let _ = std::fs::create_dir_all(&spec.work_dir);
-                    self.job = Some(bdr_job::runner::spawn(steps));
-                    self.job_work_dir = Some(spec.work_dir);
-                }
-                Err(e) => self.error = Some(e.to_string()),
-            },
-            None => self.error = Some("Impossibile preparare il lavoro per questo titolo.".into()),
+    // ---- Progetti ----
+
+    fn project(&self) -> Option<Project> {
+        let disc = self.disc.as_ref()?;
+        Some(Project {
+            disc: disc_folder(&disc.root).to_path_buf(),
+            title: self.title()?.name.clone(),
+            tracks: self
+                .tracks
+                .iter()
+                .map(|t| TrackChoice {
+                    pid: t.track.pid,
+                    keep: t.track.keep,
+                    convert_kbps: t.track.convert_kbps,
+                })
+                .collect(),
+            settings: self.settings.clone(),
+        })
+    }
+
+    fn save_project(&mut self) {
+        let Some(p) = self.project() else { return };
+        let name = format!("{}.bdking", disc_name(&p.disc));
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Progetto bdking", &["bdking"])
+            .set_file_name(name)
+            .save_file()
+        {
+            let json = serde_json::to_string_pretty(&p).unwrap_or_default();
+            match std::fs::write(&path, json) {
+                Ok(()) => self.notice = Some(format!("Progetto salvato in {}", path.display())),
+                Err(e) => self.error = Some(format!("Salvataggio non riuscito: {e}")),
+            }
         }
     }
 
-    fn job_spec(&self, report: &FitReport, out_path: PathBuf) -> Option<JobSpec> {
-        let disc = self.disc.as_ref()?;
-        let title = self.title()?;
+    fn open_project(&mut self, path: &Path) {
+        let p: Project = match std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
+        {
+            Ok(p) => p,
+            Err(e) => {
+                self.error = Some(format!("Progetto non leggibile: {e}"));
+                return;
+            }
+        };
+        self.settings = p.settings;
+        self.pending_choices = Some(p.tracks);
+        self.open(p.disc);
+        if let Some(i) = self
+            .disc
+            .as_ref()
+            .and_then(|d| d.titles.iter().position(|t| t.name == p.title))
+        {
+            if i != self.selected_title {
+                self.select_title(i);
+            }
+        }
+    }
+
+    // ---- Lavori e coda ----
+
+    fn pick_output(&self) -> Option<PathBuf> {
+        let name = self
+            .disc
+            .as_ref()
+            .map(|d| disc_name(&d.root))
+            .unwrap_or_else(|| "film".into());
+        match self.settings.output {
+            Output::BdmvFolder => rfd::FileDialog::new()
+                .set_title("Cartella di destinazione")
+                .pick_folder()
+                .map(|p| p.join(&name)),
+            Output::Iso => rfd::FileDialog::new()
+                .add_filter("Immagine ISO", &["iso"])
+                .set_file_name(format!("{name}.iso"))
+                .save_file(),
+            Output::Mkv => rfd::FileDialog::new()
+                .add_filter("Matroska", &["mkv"])
+                .set_file_name(format!("{name}.mkv"))
+                .save_file(),
+        }
+    }
+
+    /// Prepara il lavoro del disco aperto e lo mette in coda.
+    fn enqueue_current(&mut self, report: &FitReport) -> bool {
+        let Some(out_path) = self.pick_output() else {
+            return false;
+        };
+        let spec = match self.job_spec(report, out_path) {
+            Ok(s) => s,
+            Err(e) => {
+                self.error = Some(e);
+                return false;
+            }
+        };
+        match bdr_job::build_steps(&spec) {
+            Ok(steps) => {
+                let name = format!(
+                    "{} ({})",
+                    self.disc
+                        .as_ref()
+                        .map(|d| disc_name(&d.root))
+                        .unwrap_or_default(),
+                    self.title().map(|t| t.name.clone()).unwrap_or_default()
+                );
+                let detail = match &spec.reencode {
+                    Some(r) => format!(
+                        "Ricodifica con {} a {:.1} Mbit/s, {}",
+                        r.encoder.name(),
+                        r.video_kbps as f64 / 1000.0,
+                        self.target().label()
+                    ),
+                    None => format!("Copia diretta, {}", self.target().label()),
+                };
+                self.queue.push(QueueItem {
+                    name,
+                    detail,
+                    steps,
+                    work_dir: spec.work_dir,
+                    out_path: spec.out_path,
+                    status: QueueStatus::Waiting,
+                });
+                true
+            }
+            Err(e) => {
+                self.error = Some(e.to_string());
+                false
+            }
+        }
+    }
+
+    fn start_queue(&mut self) {
+        self.run_queue = true;
+        self.ran_any = false;
+    }
+
+    fn cancel_current(&mut self) {
+        self.run_queue = false;
+        if let Some(j) = &self.job {
+            j.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn poll_queue(&mut self, ctx: &egui::Context) {
+        if let (Some(i), Some(job)) = (self.running, self.job.clone()) {
+            let s = job.snapshot();
+            if s.outcome != Outcome::Running {
+                let item = &mut self.queue[i];
+                item.status = match s.outcome {
+                    Outcome::Done => QueueStatus::Done,
+                    Outcome::Cancelled => QueueStatus::Cancelled,
+                    Outcome::Failed(e) => QueueStatus::Failed(e),
+                    Outcome::Running => unreachable!(),
+                };
+                let lines = job.log_all();
+                if self.settings.save_log {
+                    let log_path = log_path_for(&item.out_path);
+                    let _ = std::fs::write(&log_path, lines.join("\n"));
+                }
+                self.log.extend(lines);
+                if item.status == QueueStatus::Done && self.settings.remove_work_files {
+                    let _ = std::fs::remove_dir_all(&item.work_dir);
+                }
+                if item.status != QueueStatus::Done {
+                    self.run_queue = false;
+                }
+                self.running = None;
+                self.ran_any = true;
+            }
+        }
+        if self.running.is_none() && self.run_queue {
+            if let Some(i) = self
+                .queue
+                .iter()
+                .position(|q| q.status == QueueStatus::Waiting)
+            {
+                let item = &mut self.queue[i];
+                let _ = std::fs::create_dir_all(&item.work_dir);
+                item.status = QueueStatus::Running;
+                self.log.push(format!("=== {} ===", item.name));
+                self.job = Some(bdr_job::runner::spawn_with(
+                    item.steps.clone(),
+                    self.settings.priority,
+                ));
+                self.running = Some(i);
+            } else {
+                self.run_queue = false;
+                if self.ran_any {
+                    self.ran_any = false;
+                    self.queue_finished(ctx);
+                }
+            }
+        }
+    }
+
+    fn queue_finished(&mut self, ctx: &egui::Context) {
+        let all_ok = self.queue.iter().all(|q| q.status == QueueStatus::Done);
+        if self.settings.beep {
+            system::beep();
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+            egui::UserAttentionType::Informational,
+        ));
+        if self.shutdown_after && all_ok {
+            match system::shutdown() {
+                Ok(()) => {
+                    self.notice = Some(if cfg!(windows) {
+                        "Il computer si spegne tra 2 minuti. Per annullare: shutdown /a".into()
+                    } else {
+                        "Spegnimento in corso.".into()
+                    })
+                }
+                Err(e) => self.error = Some(format!("Spegnimento non riuscito: {e}")),
+            }
+        }
+    }
+
+    fn job_spec(&self, report: &FitReport, out_path: PathBuf) -> Result<JobSpec, String> {
+        let no_title = || "Impossibile preparare il lavoro per questo titolo.".to_string();
+        let disc = self.disc.as_ref().ok_or_else(no_title)?;
+        let title = self.title().ok_or_else(no_title)?;
         let video = self
             .tracks
             .iter()
-            .find(|t| t.track.kind == TrackKind::Video)?;
+            .find(|t| t.track.kind == TrackKind::Video)
+            .ok_or_else(no_title)?;
         let vcodec = match video.codec {
             Some(Codec::Hevc) => VideoCodec::Hevc,
             Some(Codec::Vc1) => VideoCodec::Vc1,
@@ -390,16 +686,27 @@ impl App {
             })
             .collect();
         let video_pid = video.track.pid;
+        let s = &self.settings;
 
         let reencode = match &report.verdict {
             Verdict::Fits { .. } => None,
             Verdict::NeedsReencode { video_kbps, .. } => {
-                let encoder = if uhd || vcodec == VideoCodec::Hevc {
-                    Encoder::X265
-                } else {
-                    Encoder::X264
+                let encoder = match s.encoder {
+                    EncoderChoice::X26x if uhd || vcodec == VideoCodec::Hevc => Encoder::X265,
+                    EncoderChoice::X26x => Encoder::X264,
+                    EncoderChoice::NvEnc => Encoder::NvEnc,
+                    EncoderChoice::QsvEnc => Encoder::QsvEnc,
+                    EncoderChoice::VceEnc => Encoder::VceEnc,
                 };
-                let hdr = if encoder == Encoder::X265 {
+                if encoder.is_gpu() && bdr_tools::find(encoder.tool()).is_none() {
+                    return Err(format!(
+                        "{} non è installato su questo computer: scegli un altro codificatore in Impostazioni.",
+                        encoder.tool().binary()
+                    ));
+                }
+                let hevc_out = matches!(encoder, Encoder::X265)
+                    || (encoder.is_gpu() && (uhd || vcodec == VideoCodec::Hevc));
+                let hdr = if hevc_out {
                     probe_hdr(&segments, video_pid)
                 } else {
                     None
@@ -407,20 +714,31 @@ impl App {
                 Some(Reencode {
                     encoder,
                     video_kbps: *video_kbps,
-                    two_pass: self.two_pass,
-                    preset: self.preset.clone(),
+                    two_pass: s.two_pass,
+                    preset: bdr_job::X26X_PRESETS[usize::from(s.quality.min(4))].to_string(),
                     hdr,
+                    resize_720: s.resize_720,
+                    deinterlace: s.deinterlace,
+                    quality: s.quality,
                 })
             }
-            Verdict::Impossible => return None,
+            Verdict::Impossible => return Err(
+                "Non entra nemmeno ricodificando: togli delle tracce o scegli un disco più grande."
+                    .into(),
+            ),
         };
         let kept = |kind: TrackKind| {
             self.tracks
                 .iter()
                 .filter(move |t| t.track.kind == kind && t.track.keep)
         };
+        let base = s
+            .work_dir
+            .clone()
+            .unwrap_or_else(|| out_path.parent().unwrap_or(&out_path).to_path_buf());
+        let work_dir = base.join(format!("bdking-temp-{}", disc_name(&disc.root)));
 
-        Some(JobSpec {
+        Ok(JobSpec {
             playlist: Some(disc.playlist_path(title)),
             segments,
             duration_secs: title.playlist.duration_secs(),
@@ -447,11 +765,43 @@ impl App {
                 })
                 .collect(),
             reencode,
-            output: self.output,
-            work_dir: out_path.parent().unwrap_or(&out_path).join("bdking-temp"),
+            output: s.output,
+            work_dir,
             out_path,
         })
     }
+}
+
+/// Nome del disco dalla cartella, senza caratteri vietati nei nomi di file.
+fn disc_name(root: &Path) -> String {
+    let root = disc_folder(root);
+    let n = root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "film".into());
+    n.chars()
+        .map(|c| if "<>:\"/\\|?*".contains(c) { '_' } else { c })
+        .collect()
+}
+
+/// Cartella del disco: quella che contiene BDMV.
+fn disc_folder(root: &Path) -> &Path {
+    if root.file_name().is_some_and(|n| n.eq_ignore_ascii_case("BDMV")) {
+        root.parent().unwrap_or(root)
+    } else {
+        root
+    }
+}
+
+/// Il registro si salva accanto al risultato.
+fn log_path_for(out: &Path) -> PathBuf {
+    let stem = out
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "bdking".into());
+    out.parent()
+        .unwrap_or(out)
+        .join(format!("{stem}-registro-bdking.txt"))
 }
 
 fn mk(
@@ -494,10 +844,14 @@ fn audio_codec(c: Option<Codec>) -> AudioCodec {
 fn probe_hdr(segments: &[bdr_job::Segment], pid: u16) -> Option<bdr_job::HdrMeta> {
     let ffprobe = bdr_tools::find(Tool::Ffprobe)?;
     let input = segments.first()?.path.to_string_lossy().into_owned();
-    let out = std::process::Command::new(ffprobe)
-        .args(bdr_job::hdr::ffprobe_args(&input, pid))
-        .output()
-        .ok()?;
+    let mut cmd = std::process::Command::new(ffprobe);
+    cmd.args(bdr_job::hdr::ffprobe_args(&input, pid));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().ok()?;
     bdr_job::hdr::parse_ffprobe(&String::from_utf8_lossy(&out.stdout))
 }
 
@@ -506,402 +860,22 @@ fn fmt_duration(secs: f64) -> String {
     format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
 }
 
-impl App {
-    fn top_panel(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("top").show(ctx, |ui| {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.heading("bdking");
-                ui.separator();
-                if ui.button("Apri cartella Blu-ray…").clicked() {
-                    if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                        self.open(path);
-                    }
-                }
-                if let Some(d) = &self.disc {
-                    ui.label(d.root.display().to_string());
-                }
-            });
-            let missing = bdr_tools::missing_required(&self.tools);
-            if !missing.is_empty() {
-                let names: Vec<_> = missing.iter().map(|t| t.binary()).collect();
-                ui.colored_label(
-                    space_bar::BAD,
-                    format!("Installazione incompleta, mancano: {}", names.join(", ")),
-                );
-            }
-            ui.label(
-                egui::RichText::new("bdking lavora solo su dischi non protetti o già in chiaro.")
-                    .small()
-                    .weak(),
-            );
-            ui.add_space(4.0);
-        });
-    }
-
-    fn side_panel(&mut self, ctx: &egui::Context, report: Option<&FitReport>) {
-        egui::SidePanel::right("options")
-            .min_width(290.0)
-            .show(ctx, |ui| {
-                ui.heading("Destinazione");
-                egui::ComboBox::from_id_salt("target")
-                    .selected_text(self.target.label())
-                    .show_ui(ui, |ui| {
-                        for t in [Target::Bd50, Target::Bd25, Target::Bd9, Target::Bd5] {
-                            ui.selectable_value(&mut self.target, t, t.label());
-                        }
-                        let custom = Target::Custom {
-                            bytes: (self.custom_gb * 1e9) as u64,
-                        };
-                        ui.selectable_value(&mut self.target, custom, "Personalizzata");
-                    });
-                if let Target::Custom { .. } = self.target {
-                    ui.add(
-                        egui::DragValue::new(&mut self.custom_gb)
-                            .range(1.0..=200.0)
-                            .suffix(" GB"),
-                    );
-                    self.target = Target::Custom {
-                        bytes: (self.custom_gb * 1e9) as u64,
-                    };
-                }
-                ui.add(
-                    egui::Slider::new(&mut self.reserve_percent, 0.0..=8.0).text("% di margine"),
-                );
-                ui.separator();
-                ui.label("Formato di uscita");
-                ui.radio_value(
-                    &mut self.output,
-                    Output::Iso,
-                    "Immagine ISO da masterizzare",
-                );
-                ui.radio_value(&mut self.output, Output::BdmvFolder, "Cartella BDMV");
-                ui.radio_value(
-                    &mut self.output,
-                    Output::Mkv,
-                    "File MKV (solo copia diretta)",
-                );
-                ui.separator();
-                ui.label("Se serve ricodificare");
-                egui::ComboBox::from_id_salt("preset")
-                    .selected_text(format!("Preset {}", self.preset))
-                    .show_ui(ui, |ui| {
-                        for p in PRESETS_X26X {
-                            ui.selectable_value(&mut self.preset, p.to_string(), p);
-                        }
-                    });
-                ui.checkbox(&mut self.two_pass, "Due passate (dimensione più precisa)");
-                ui.separator();
-
-                let running = self
-                    .job
-                    .as_ref()
-                    .is_some_and(|j| j.snapshot().outcome == Outcome::Running);
-                let verdict = report.map(|r| &r.verdict);
-                let needs_reencode = matches!(verdict, Some(Verdict::NeedsReencode { .. }));
-                let can_start = verdict.is_some_and(|v| *v != Verdict::Impossible)
-                    && !running
-                    && bdr_tools::missing_required(&self.tools).is_empty()
-                    && !(self.output == Output::Mkv && needs_reencode);
-                let label = if needs_reencode {
-                    "Avvia ricodifica"
-                } else {
-                    "Avvia copia diretta"
-                };
-                if ui
-                    .add_enabled(
-                        can_start,
-                        egui::Button::new(egui::RichText::new(label).size(16.0)),
-                    )
-                    .clicked()
-                {
-                    if let Some(r) = report {
-                        self.start_job(r);
-                    }
-                }
-
-                if let Some(job) = self.job.clone() {
-                    let s = job.snapshot();
-                    ui.add_space(6.0);
-                    ui.label(format!(
-                        "Passo {} di {}: {}",
-                        s.step_index + 1,
-                        s.step_count,
-                        s.step_label
-                    ));
-                    ui.add(egui::ProgressBar::new(s.overall as f32).show_percentage());
-                    match &s.outcome {
-                        Outcome::Running => {
-                            if ui.button("Annulla").clicked() {
-                                job.cancel.store(true, Ordering::Relaxed);
-                            }
-                        }
-                        Outcome::Done => {
-                            ui.colored_label(space_bar::OK, "Completato.");
-                            if let Some(dir) = self.job_work_dir.take() {
-                                let _ = std::fs::remove_dir_all(dir);
-                            }
-                        }
-                        Outcome::Cancelled => {
-                            ui.label("Annullato.");
-                        }
-                        Outcome::Failed(e) => {
-                            ui.colored_label(space_bar::BAD, e);
-                        }
-                    }
-                    ui.collapsing("Registro", |ui| {
-                        egui::ScrollArea::vertical()
-                            .max_height(200.0)
-                            .stick_to_bottom(true)
-                            .show(ui, |ui| {
-                                for l in job.log_tail(200) {
-                                    ui.label(egui::RichText::new(l).monospace().small());
-                                }
-                            });
-                    });
-                }
-
-                ui.separator();
-                ui.collapsing("Strumenti installati", |ui| {
-                    for f in &self.tools {
-                        let state = match &f.path {
-                            Some(p) => p.display().to_string(),
-                            None if f.tool.is_gpu_encoder() => "non presente (facoltativo)".into(),
-                            None => "MANCANTE".into(),
-                        };
-                        ui.label(format!("{}: {state}", f.tool.binary()));
-                    }
-                });
-            });
-    }
-
-    fn central_panel(&mut self, ctx: &egui::Context, report: Option<&FitReport>) {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if let Some(e) = &self.error {
-                ui.colored_label(space_bar::BAD, e);
-            }
-            let Some(disc) = &self.disc else {
-                ui.centered_and_justified(|ui| {
-                    ui.label("Apri una cartella che contiene BDMV per iniziare.");
-                });
-                return;
-            };
-
-            let mut clicked = None;
-            let candidates = disc.titles.iter().filter(|t| t.is_candidate()).count();
-            egui::CollapsingHeader::new(format!(
-                "Scegli il titolo: {candidates} possibili film su {} playlist",
-                disc.titles.len()
-            ))
-            .default_open(true)
-            .show(ui, |ui| {
-                if candidates > 1 {
-                    ui.label(
-                        egui::RichText::new(
-                            "Molti dischi contengono playlist \"esca\". Quella con ★ è la più probabile: \
-                             se le lingue o la durata non tornano, scegline un'altra.",
-                        )
-                        .small()
-                        .weak(),
-                    );
-                }
-                ui.checkbox(&mut self.show_all_titles, "Mostra anche menu, trailer ed extra");
-                egui::ScrollArea::vertical().id_salt("titles").max_height(190.0).show(ui, |ui| {
-                    egui::Grid::new("titles_grid").striped(true).num_columns(6).show(ui, |ui| {
-                        ui.strong("Playlist");
-                        ui.strong("Durata");
-                        ui.strong("Pezzi");
-                        ui.strong("Spazio");
-                        ui.strong("Audio");
-                        ui.strong("Sottotitoli");
-                        ui.end_row();
-                        for (i, t) in disc.titles.iter().enumerate() {
-                            if !self.show_all_titles && !t.is_candidate() && i != self.selected_title {
-                                continue;
-                            }
-                            let star = if i == 0 && t.is_candidate() { "★ " } else { "" };
-                            if ui
-                                .selectable_label(i == self.selected_title, format!("{star}{}", t.name))
-                                .clicked()
-                            {
-                                clicked = Some(i);
-                            }
-                            ui.label(fmt_duration(t.playlist.duration_secs()));
-                            let pieces = t.playlist.items.len().to_string();
-                            if t.repeats_clips {
-                                ui.label(pieces + " (ripete clip)")
-                                    .on_hover_text("Lo stesso clip compare più volte: tipico delle playlist esca.");
-                            } else {
-                                ui.label(pieces);
-                            }
-                            ui.label(space_bar::gb(t.size_bytes));
-                            ui.label(t.audio_languages.join(", "));
-                            ui.label(t.subtitle_count.to_string());
-                            ui.end_row();
-                        }
-                    });
-                });
-            });
-            if let Some(i) = clicked {
-                self.select_title(i);
-            }
-
-            ui.add_space(6.0);
-            if let Some(a) = &self.analysis {
-                let done = a.progress.done.load(Ordering::Relaxed) as f32;
-                let total = a.progress.total.load(Ordering::Relaxed).max(1) as f32;
-                ui.label("Misuro lo spazio occupato da ogni traccia…");
-                ui.add(egui::ProgressBar::new(done / total).show_percentage());
-            } else if let Some(r) = report {
-                let label = self.target.label();
-                space_bar::verdict(ui, r, &label);
-                ui.add_space(8.0);
-                space_bar::show(ui, r, &label);
-                ui.horizontal(|ui| {
-                    if let Some((_, ScanMode::Sampled { .. })) = &self.measured {
-                        ui.label(
-                            egui::RichText::new("Stima rapida su campioni del disco.")
-                                .small()
-                                .weak(),
-                        );
-                        if ui.small_button("Misura precisa").clicked() {
-                            self.start_analysis(ScanMode::Full);
-                        }
-                    } else {
-                        ui.label(egui::RichText::new("Misura precisa.").small().weak());
-                    }
-                });
-                // Suggerimento: quanto si risparmia tenendo solo italiano + originale.
-                if let Some(input) = self.fit_input() {
-                    let only_ita = fit(&keep_only_languages(&input, &["ita"]));
-                    if only_ita.remux_bytes + r.remux_bytes / 200 < r.remux_bytes {
-                        let fits_now = matches!(only_ita.verdict, Verdict::Fits { .. });
-                        let msg = format!(
-                            "Tenendo solo italiano e lingua originale risparmi {}{}",
-                            space_bar::gb(r.remux_bytes - only_ita.remux_bytes),
-                            if fits_now {
-                                ": così entra senza ricodifica."
-                            } else {
-                                "."
-                            }
-                        );
-                        ui.horizontal(|ui| {
-                            ui.label(msg);
-                            if ui.button("Applica").clicked() {
-                                self.apply_languages(&["ita"]);
-                            }
-                        });
-                    }
-                    // Suggerimento: convertire l'audio HD tenuto in Dolby Digital.
-                    let mut converted = input.clone();
-                    for (t, ui_t) in converted.tracks.iter_mut().zip(&self.tracks) {
-                        if t.keep
-                            && t.convert_kbps.is_none()
-                            && ui_t.codec.is_some_and(|c| c.is_hd_audio())
-                        {
-                            t.convert_kbps = Some(640);
-                        }
-                    }
-                    let conv = fit(&converted);
-                    if conv.remux_bytes + r.remux_bytes / 200 < r.remux_bytes {
-                        let fits_now = matches!(conv.verdict, Verdict::Fits { .. });
-                        let msg = format!(
-                            "Convertendo l'audio HD tenuto in Dolby Digital 640k risparmi {}{}",
-                            space_bar::gb(r.remux_bytes - conv.remux_bytes),
-                            if fits_now {
-                                ": così entra senza ricodifica."
-                            } else {
-                                "."
-                            }
-                        );
-                        ui.horizontal(|ui| {
-                            ui.label(msg);
-                            if ui.button("Applica").clicked() {
-                                for (ui_t, t) in self.tracks.iter_mut().zip(&converted.tracks) {
-                                    ui_t.track.convert_kbps = t.convert_kbps;
-                                }
-                            }
-                        });
-                    }
-                }
-            }
-
-            ui.separator();
-            ui.heading("Tracce");
-            let total = report.map(|r| r.original_bytes).unwrap_or(0).max(1);
-            egui::ScrollArea::vertical()
-                .id_salt("tracks")
-                .show(ui, |ui| {
-                    egui::Grid::new("tracks_grid")
-                        .striped(true)
-                        .num_columns(6)
-                        .show(ui, |ui| {
-                            ui.strong("Tieni");
-                            ui.strong("Tipo");
-                            ui.strong("Lingua");
-                            ui.strong("Formato");
-                            ui.strong("Spazio");
-                            ui.strong("Opzioni");
-                            ui.end_row();
-                            for t in &mut self.tracks {
-                                let hd = t.codec.is_some_and(|c| c.is_hd_audio());
-                                let tr = &mut t.track;
-                                let fixed = tr.kind == TrackKind::Video
-                                    || (tr.kind == TrackKind::Other && tr.pid == 0);
-                                ui.add_enabled(!fixed, egui::Checkbox::without_text(&mut tr.keep));
-                                let (kind, color) = match tr.kind {
-                                    TrackKind::Video | TrackKind::ExtraVideo => {
-                                        ("Video", space_bar::VIDEO)
-                                    }
-                                    TrackKind::Audio => ("Audio", space_bar::AUDIO),
-                                    TrackKind::Subtitle => ("Sottotitoli", space_bar::SUBS),
-                                    TrackKind::Other => ("Altro", space_bar::OTHER),
-                                };
-                                ui.colored_label(color, kind);
-                                ui.label(tr.language.clone().unwrap_or_default());
-                                ui.label(&tr.label);
-                                if tr.bytes > 0 {
-                                    ui.label(format!(
-                                        "{} ({:.0}%)",
-                                        space_bar::gb(tr.bytes),
-                                        tr.bytes as f64 * 100.0 / total as f64
-                                    ));
-                                } else {
-                                    ui.label("…");
-                                }
-                                if tr.kind == TrackKind::Audio && hd {
-                                    let mut conv = tr.convert_kbps.is_some();
-                                    let cb = egui::Checkbox::new(
-                                        &mut conv,
-                                        "Converti in Dolby Digital 640k",
-                                    );
-                                    if ui.add_enabled(tr.keep, cb).changed() {
-                                        tr.convert_kbps = conv.then_some(640);
-                                    }
-                                } else {
-                                    ui.label("");
-                                }
-                                ui.end_row();
-                            }
-                        });
-                });
-        });
-    }
-}
-
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_analysis();
-        let job_running = self
-            .job
-            .as_ref()
-            .is_some_and(|j| j.snapshot().outcome == Outcome::Running);
-        if self.analysis.is_some() || job_running {
+        self.poll_queue(ctx);
+        if self.analysis.is_some() || self.running.is_some() || self.run_queue {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
-        self.top_panel(ctx);
+        if self.settings != self.saved_settings {
+            let _ = self.settings.save();
+            self.saved_settings = self.settings.clone();
+        }
         let report = self.fit_input().map(|i| fit(&i));
-        self.side_panel(ctx, report.as_ref());
+        self.menu_bar(ctx);
+        self.bottom_panel(ctx, report.as_ref());
+        self.side_panel(ctx);
         self.central_panel(ctx, report.as_ref());
+        self.windows(ctx);
     }
 }

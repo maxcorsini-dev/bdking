@@ -67,6 +67,47 @@ pub struct SubtitleTrack {
 pub enum Encoder {
     X265,
     X264,
+    /// NVEncC (schede NVIDIA).
+    NvEnc,
+    /// QSVEncC (grafica Intel).
+    QsvEnc,
+    /// VCEEncC (schede AMD).
+    VceEnc,
+}
+
+impl Encoder {
+    pub fn is_gpu(self) -> bool {
+        matches!(self, Encoder::NvEnc | Encoder::QsvEnc | Encoder::VceEnc)
+    }
+
+    pub fn tool(self) -> Tool {
+        match self {
+            Encoder::X265 | Encoder::X264 => Tool::Ffmpeg,
+            Encoder::NvEnc => Tool::NvEncC,
+            Encoder::QsvEnc => Tool::QsvEncC,
+            Encoder::VceEnc => Tool::VceEncC,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Encoder::X265 => "x265",
+            Encoder::X264 => "x264",
+            Encoder::NvEnc => "NVEnc (NVIDIA)",
+            Encoder::QsvEnc => "QSVEnc (Intel)",
+            Encoder::VceEnc => "VCEEnc (AMD)",
+        }
+    }
+}
+
+/// `true` se il video ricodificato è HEVC (H.265), `false` se è H.264.
+/// Con le schede video si resta in HEVC per i dischi UHD e le sorgenti HEVC.
+pub fn output_is_hevc(r: &Reencode, video: &VideoTrack) -> bool {
+    match r.encoder {
+        Encoder::X265 => true,
+        Encoder::X264 => false,
+        _ => video.uhd || video.codec == VideoCodec::Hevc,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,7 +118,24 @@ pub struct Reencode {
     /// Preset di x264/x265: "medium", "slow", "slower"...
     pub preset: String,
     pub hdr: Option<HdrMeta>,
+    /// Riduce un 1080p a 1280x720.
+    #[serde(default)]
+    pub resize_720: bool,
+    /// Applica il deinterlacciamento (sorgenti 1080i).
+    #[serde(default)]
+    pub deinterlace: bool,
+    /// Livello di qualità per gli encoder su scheda video, da 0 (più veloce)
+    /// a 4 (più lento e migliore). Per x264/x265 vale `preset`.
+    #[serde(default = "default_quality")]
+    pub quality: u8,
 }
+
+fn default_quality() -> u8 {
+    3
+}
+
+/// Preset di x264/x265 per i cinque livelli di qualità.
+pub const X26X_PRESETS: [&str; 5] = ["veryfast", "faster", "fast", "slow", "slower"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Output {
@@ -128,6 +186,9 @@ pub enum ProgressKind {
     },
     /// tsMuxeR stampa righe come `42.1% complete`.
     TsMuxer,
+    /// Gli encoder di rigaya (NVEncC, QSVEncC, VCEEncC) stampano righe come
+    /// `[42.1%] 1234 frames: ...`.
+    Percent,
     None,
 }
 
@@ -228,8 +289,8 @@ fn pid_map(spec: &JobSpec, pid: u16) -> String {
 }
 
 pub fn video_es_path(spec: &JobSpec) -> PathBuf {
-    let ext = match spec.reencode.as_ref().map(|r| r.encoder) {
-        Some(Encoder::X264) => "264",
+    let ext = match &spec.reencode {
+        Some(r) if !output_is_hevc(r, &spec.video) => "264",
         _ => "hevc",
     };
     spec.work_dir.join(format!("video.{ext}"))
@@ -253,7 +314,7 @@ pub fn encoder_params(
     let keyint = fps.round() as u32;
     let mut p: Vec<String> = Vec::new();
     match r.encoder {
-        Encoder::X265 => {
+        Encoder::X265 | Encoder::NvEnc | Encoder::QsvEnc | Encoder::VceEnc => {
             if video.uhd {
                 p.push(s("uhd-bd=1"));
             }
@@ -308,10 +369,116 @@ pub fn encoder_params(
         p.push(format!("stats={}", path_str(stats).replace(':', "\\:")));
     }
     let key = match r.encoder {
-        Encoder::X265 => "-x265-params",
         Encoder::X264 => "-x264-params",
+        _ => "-x265-params",
     };
     (s(key), p.join(":"))
+}
+
+/// Comando per NVEncC, QSVEncC o VCEEncC: leggono l'elenco `ffconcat` con
+/// libavformat e scrivono il video grezzo per tsMuxeR.
+pub fn gpu_encoder_args(spec: &JobSpec, r: &Reencode) -> Vec<String> {
+    let hevc = output_is_hevc(r, &spec.video);
+    let q = usize::from(r.quality.min(4));
+    let fps = spec
+        .video
+        .fps
+        .as_deref()
+        .and_then(|f| f.parse::<f64>().ok())
+        .unwrap_or(24.0);
+    let max_kbps = if hevc {
+        (r.video_kbps * 2).clamp(r.video_kbps, 100_000)
+    } else {
+        40_000.min(r.video_kbps * 2).max(r.video_kbps)
+    };
+    let mut a = vec![
+        s("--avsw"),
+        s("--input-format"),
+        s("concat"),
+        s("--input-option"),
+        s("safe:0"),
+        s("-i"),
+        path_str(&ffconcat_path(spec)),
+        s("--avsync"),
+        s("forcecfr"),
+        s("-c"),
+        s(if hevc { "hevc" } else { "h264" }),
+        s("--vbr"),
+        r.video_kbps.to_string(),
+        s("--max-bitrate"),
+        max_kbps.to_string(),
+        s("--vbv-bufsize"),
+        (if hevc { 75_000 } else { 30_000 }).to_string(),
+        s("--gop-len"),
+        (fps.round() as u32).to_string(),
+        s("--aud"),
+        s("--repeat-headers"),
+        s("--pic-struct"),
+    ];
+    match r.encoder {
+        Encoder::NvEnc => {
+            let p = ["P4", "P5", "P6", "P7", "P7"][q];
+            a.extend([s("--preset"), s(p)]);
+            if q == 4 {
+                a.extend([s("--lookahead"), s("32")]);
+            }
+            if r.two_pass {
+                a.extend([s("--multipass"), s("2pass-full")]);
+            }
+        }
+        Encoder::QsvEnc => {
+            let p = ["fast", "balanced", "high", "higher", "best"][q];
+            a.extend([s("--quality"), s(p)]);
+        }
+        Encoder::VceEnc => {
+            let p = ["fast", "balanced", "balanced", "slow", "slower"][q];
+            a.extend([s("--preset"), s(p)]);
+        }
+        _ => {}
+    }
+    if hevc {
+        if spec.video.uhd {
+            a.extend([s("--level"), s("5.1"), s("--tier"), s("high")]);
+        } else {
+            a.extend([s("--level"), s("4.1")]);
+        }
+        if r.hdr.is_some() || spec.video.uhd {
+            a.extend([s("--output-depth"), s("10")]);
+        }
+        if r.hdr.is_some() {
+            a.extend([
+                s("--colorprim"),
+                s("bt2020"),
+                s("--transfer"),
+                s("smpte2084"),
+                s("--colormatrix"),
+                s("bt2020nc"),
+                s("--master-display"),
+                s("copy"),
+                s("--max-cll"),
+                s("copy"),
+            ]);
+        }
+    } else {
+        a.extend([
+            s("--level"),
+            s("4.1"),
+            s("--colorprim"),
+            s("bt709"),
+            s("--transfer"),
+            s("bt709"),
+            s("--colormatrix"),
+            s("bt709"),
+        ]);
+    }
+    if r.deinterlace {
+        a.push(s("--vpp-yadif"));
+    }
+    if r.resize_720 && !spec.video.uhd {
+        a.extend([s("--output-res"), s("1280x720")]);
+    }
+    a.extend([s("-f"), s("raw"), s("-o"), path_str(&video_es_path(spec))]);
+    a
 }
 
 fn tsmuxer_codec_video(c: VideoCodec) -> &'static str {
@@ -368,9 +535,9 @@ pub fn tsmuxer_meta(spec: &JobSpec) -> String {
     }
     let mut lines = vec![opts.join(" ")];
 
-    let codec = tsmuxer_codec_video(match spec.reencode.as_ref().map(|r| r.encoder) {
-        Some(Encoder::X265) => VideoCodec::Hevc,
-        Some(Encoder::X264) => VideoCodec::Avc,
+    let codec = tsmuxer_codec_video(match &spec.reencode {
+        Some(r) if output_is_hevc(r, &spec.video) => VideoCodec::Hevc,
+        Some(_) => VideoCodec::Avc,
         None => spec.video.codec,
     });
     if spec.reencode.is_some() {
@@ -431,16 +598,26 @@ pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
     let dur = spec.duration_secs;
     let mut steps = Vec::new();
 
-    if let Some(r) = &spec.reencode {
+    if let Some(r) = spec.reencode.as_ref().filter(|r| r.encoder.is_gpu()) {
+        steps.push(Step {
+            label: format!("Ricodifica video con {}", r.encoder.name()),
+            tool: r.encoder.tool(),
+            args: gpu_encoder_args(spec, r),
+            progress: ProgressKind::Percent,
+            weight: 1.0,
+            write_files: concat.clone(),
+        });
+    } else if let Some(r) = &spec.reencode {
         let out = video_es_path(spec);
-        let format = match r.encoder {
-            Encoder::X265 => "hevc",
-            Encoder::X264 => "h264",
+        let format = if r.encoder == Encoder::X264 {
+            "h264"
+        } else {
+            "hevc"
         };
         let (lib, pix) = match (r.encoder, r.hdr.is_some() || spec.video.uhd) {
-            (Encoder::X265, true) => ("libx265", "yuv420p10le"),
-            (Encoder::X265, false) => ("libx265", "yuv420p"),
             (Encoder::X264, _) => ("libx264", "yuv420p"),
+            (_, true) => ("libx265", "yuv420p10le"),
+            (_, false) => ("libx265", "yuv420p"),
         };
         let stats = spec.work_dir.join("passlog");
         let passes: Vec<Option<(u8, &Path)>> = if r.two_pass {
@@ -467,6 +644,16 @@ pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
                 s(pix),
             ]);
             a.extend([s("-b:v"), format!("{}k", r.video_kbps)]);
+            let mut filters = Vec::new();
+            if r.deinterlace {
+                filters.push(s("yadif"));
+            }
+            if r.resize_720 && !spec.video.uhd {
+                filters.push(s("scale=1280:720"));
+            }
+            if !filters.is_empty() {
+                a.extend([s("-vf"), filters.join(",")]);
+            }
             // Stessa cadenza fissa in entrambe le passate: ai punti di giunzione tra
             // i pezzi FFmpeg potrebbe altrimenti duplicare fotogrammi in modo diverso,
             // e la seconda passata di x265 fallirebbe.
@@ -520,6 +707,9 @@ pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
                 s("ac3"),
                 s("-b:a"),
                 format!("{kbps}k"),
+                // Sotto i 256 kbps il Dolby Digital si fa in stereo.
+                s("-ac"),
+                s(if kbps < 256 { "2" } else { "6" }),
                 s("-f"),
                 s("ac3"),
             ]);
@@ -650,7 +840,55 @@ mod tests {
                 master_display: Some(s("G(1,2)B(3,4)R(5,6)WP(7,8)L(9,10)")),
                 max_cll: Some(s("1000,400")),
             }),
+            resize_720: false,
+            deinterlace: false,
+            quality: 3,
         }
+    }
+
+    #[test]
+    fn nvenc_reads_ffconcat_and_keeps_hdr10() {
+        let mut r = x265();
+        r.encoder = Encoder::NvEnc;
+        let sp = spec(Some(r), Output::Iso);
+        let steps = build_steps(&sp).unwrap();
+        // Un solo passo video (le due passate le fa NVEnc), poi AC3 e tsMuxeR.
+        assert_eq!(steps.len(), 3);
+        let a = steps[0].args.join(" ");
+        assert_eq!(steps[0].tool, Tool::NvEncC);
+        assert_eq!(steps[0].progress, ProgressKind::Percent);
+        assert!(a.contains("--avsw --input-format concat --input-option safe:0 -i"));
+        assert!(a.contains("-c hevc --vbr 42000"));
+        assert!(a.contains("--multipass 2pass-full"));
+        assert!(a.contains("--output-depth 10"));
+        assert!(a.contains("--master-display copy --max-cll copy"));
+        assert!(a.contains("--level 5.1 --tier high"));
+        assert!(a.ends_with(&format!("-o {}", work("video.hevc"))));
+        let meta = tsmuxer_meta(&sp);
+        assert!(meta.contains(&format!("V_MPEGH/ISO/HEVC, \"{}\"", work("video.hevc"))));
+    }
+
+    #[test]
+    fn gpu_keeps_h264_for_1080p_avc() {
+        let mut sp = spec(None, Output::Iso);
+        sp.video = VideoTrack {
+            pid: 0x1011,
+            codec: VideoCodec::Avc,
+            fps: Some(s("23.976")),
+            uhd: false,
+        };
+        let mut r = x265();
+        r.encoder = Encoder::QsvEnc;
+        r.hdr = None;
+        r.resize_720 = true;
+        r.quality = 4;
+        sp.reencode = Some(r);
+        let a = build_steps(&sp).unwrap()[0].args.join(" ");
+        assert!(a.contains("-c h264"));
+        assert!(a.contains("--quality best"));
+        assert!(a.contains("--output-res 1280x720"));
+        assert!(!a.contains("--output-depth"));
+        assert!(video_es_path(&sp).ends_with("video.264"));
     }
 
     #[test]
@@ -762,6 +1000,9 @@ mod tests {
             two_pass: false,
             preset: s("slow"),
             hdr: None,
+            resize_720: false,
+            deinterlace: false,
+            quality: 3,
         });
         let steps = build_steps(&sp).unwrap();
         let a = &steps[0].args;
