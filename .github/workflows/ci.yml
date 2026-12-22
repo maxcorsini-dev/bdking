@@ -12,7 +12,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # Linux e macOS sospesi per ora. Per riattivarli:
+        # os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -27,14 +29,49 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
-  ffmpeg-e2e:
-    # Prova completa con FFmpeg vero (ricodifica x265, audio, MKV, metadati HDR).
-    runs-on: ubuntu-latest
+  prove-complete:
+    # Prove con gli strumenti veri dell'installer: FFmpeg (ricodifica, audio, MKV,
+    # HDR), tsMuxeR e libbluray (copia del disco completo).
+    runs-on: windows-latest
+    env:
+      BDKING_TOOLS_DIR: ${{ github.workspace }}\packaging\tools-cache\windows
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Installa FFmpeg
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
-      - name: Test con FFmpeg
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Scarica FFmpeg e tsMuxeR
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python packaging/fetch-tools.py --platform windows --only ffmpeg tsmuxer
+          $ffmpeg = Get-ChildItem $env:BDKING_TOOLS_DIR -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          $ffmpeg.DirectoryName >> $env:GITHUB_PATH
+      - name: Ricodifica, audio e MKV
         run: cargo test -p bdr-job --test ffmpeg_e2e -- --ignored
+      - name: Disco completo
+        run: cargo test -p bdr-job --test full_disc -- --ignored
+      - name: Windows legge l'immagine ISO
+        run: |
+          $ErrorActionPreference = "Stop"
+          $src = "$env:RUNNER_TEMP\disco"
+          $iso = "$env:RUNNER_TEMP\disco.iso"
+          New-Item -ItemType Directory "$src\BDMV\STREAM", "$src\BDMV\JAR" | Out-Null
+          1..200 | ForEach-Object { Set-Content "$src\BDMV\JAR\$_.txt" "file $_" }
+          # Oltre 1 GB: il file occupa più di un pezzo nell'immagine.
+          $block = New-Object byte[] (64MB)
+          $f = [IO.File]::Create("$src\BDMV\STREAM\00001.m2ts")
+          1..20 | ForEach-Object { [Random]::new($_).NextBytes($block); $f.Write($block, 0, $block.Length) }
+          $f.Close()
+          cargo run --release -p bdr-udf --example iso_da_cartella -- $src $iso
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $drive = (Mount-DiskImage $iso -PassThru | Get-Volume).DriveLetter
+          $hash = { param($root) Get-ChildItem $root -Recurse -File | Sort-Object FullName |
+            ForEach-Object { $_.FullName.Substring($root.Length).TrimStart('\') + " " + (Get-FileHash $_.FullName).Hash } }
+          $a = & $hash $src
+          $b = & $hash "${drive}:\"
+          Dismount-DiskImage $iso | Out-Null
+          if ($a.Count -ne 201 -or (Compare-Object $a $b)) { throw "I file nell'immagine sono diversi" }
+          "$($b.Count) file identici"

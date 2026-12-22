@@ -28,13 +28,15 @@ in questo senso verranno chiuse.
 - [x] Esecuzione dei lavori con avanzamento, registro e annullamento
 - [ ] Prova su dischi reali (fase 0) e taratura delle opzioni degli encoder
 - [ ] Encoder GPU (NVEncC, QSVEncC, VCEEncC), coda di lavori (fase 2)
-- [ ] Menu e backup completo del disco (fase 3)
+- [x] Copia del disco completo con i menu, togliendo audio e sottotitoli playlist per playlist
+- [ ] Ricodifica del video dentro il disco completo
 
 ## Struttura
 
 | Cartella | Contenuto |
 | --- | --- |
-| `crates/bdr-formats` | Parser MPLS, CLPI, misura per traccia dei file M2TS, analisi della cartella BDMV |
+| `crates/bdr-formats` | Parser MPLS, CLPI, misura per traccia dei file M2TS, analisi della cartella BDMV, rimozione di tracce dai clip |
+| `crates/bdr-udf` | Scrittura di immagini ISO UDF 2.50 da un disco completo |
 | `crates/bdr-plan` | Calcolo "entra o no" e del bitrate per un supporto di dimensione fissa |
 | `crates/bdr-tools` | Ricerca degli strumenti esterni inclusi |
 | `crates/bdr-job` | Comandi di copia diretta, ricodifica e mux, esecuzione con avanzamento |
@@ -50,6 +52,16 @@ cargo run -p bdking
 
 Su Linux la finestra di scelta cartella usa il portale XDG del desktop
 (`xdg-desktop-portal`), presente nelle distribuzioni moderne.
+
+## Disco completo con menu
+
+In questa modalità ogni file del disco viene copiato com'è. Fanno eccezione i
+clip da cui si tolgono tracce: bdking ne salta i pacchetti, senza rimontare il
+video, e aggiorna gli indici (CLPI) e le playlist (MPLS). I menu scelgono audio e
+sottotitoli per numero, quindi la numerazione non cambia mai: una traccia audio
+tolta punta a una tenuta, una di sottotitoli resta ma è vuota.
+
+I dischi 3D si possono copiare solo interi e come cartella BDMV.
 
 ## Creare gli installer
 

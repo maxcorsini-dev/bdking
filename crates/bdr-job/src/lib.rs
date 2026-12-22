@@ -10,6 +10,7 @@
 //! Le opzioni degli encoder sono un punto di partenza: la fase 0 del piano le
 //! confronterà con quelle usate da BD-Rebuilder.
 
+pub mod full_disc;
 pub mod hdr;
 pub mod runner;
 

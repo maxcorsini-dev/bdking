@@ -469,7 +469,9 @@ dependencies = [
 name = "bdr-job"
 version = "0.1.0"
 dependencies = [
+ "bdr-formats",
  "bdr-tools",
+ "bdr-udf",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -488,6 +490,13 @@ name = "bdr-tools"
 version = "0.1.0"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "bdr-udf"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
 ]
 
 [[package]]

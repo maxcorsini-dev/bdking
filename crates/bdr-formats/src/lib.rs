@@ -8,6 +8,8 @@ mod reader;
 
 pub mod clpi;
 pub mod disc;
+pub mod edit;
+pub mod filter;
 pub mod mpls;
 pub mod ts;
 
@@ -25,6 +27,13 @@ pub enum Error {
         expected: &'static str,
         found: String,
     },
+    #[error("struttura non prevista: {0}")]
+    Unexpected(&'static str),
+    #[error(
+        "dati non leggibili al byte {offset}: il file è ancora protetto oppure è danneggiato. \
+         bdking lavora solo su dischi già in chiaro"
+    )]
+    NotClear { offset: u64 },
     #[error("operazione annullata")]
     Cancelled,
     #[error("errore di I/O: {0}")]

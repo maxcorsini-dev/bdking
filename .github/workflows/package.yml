@@ -16,14 +16,16 @@ jobs:
           - os: windows-latest
             platform: windows
             formats: nsis
+          # Linux e macOS sospesi per ora. Per riattivarli togliere il # iniziale
+          # dalle righe "- os" e da quelle che le seguono.
           # Solo .deb: l'AppImage prova a ricollegare le librerie degli strumenti
           # inclusi (tsMuxeR, MKVToolNix) e fallisce.
-          - os: ubuntu-latest
-            platform: linux
-            formats: deb
-          - os: macos-latest
-            platform: macos
-            formats: dmg
+          # - os: ubuntu-latest
+          #   platform: linux
+          #   formats: deb
+          # - os: macos-latest
+          #   platform: macos
+          #   formats: dmg
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

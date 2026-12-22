@@ -9,10 +9,18 @@ use bdr_plan::fit::{fit, keep_only_languages, FitReport, TrackKind, Verdict};
 use bdr_plan::Target;
 use eframe::egui;
 
-use crate::settings::{self, EncoderChoice, Settings, LANGUAGES, PRIORITY_LABELS, QUALITY_LABELS};
+use crate::settings::{
+    self, EncoderChoice, Mode, Settings, LANGUAGES, PRIORITY_LABELS, QUALITY_LABELS,
+};
 use crate::{fmt_duration, space_bar, system, App, QueueStatus, Tab};
 
-const TARGETS: [Target; 4] = [Target::Bd50, Target::Bd25, Target::Bd9, Target::Bd5];
+const TARGETS: [Target; 5] = [
+    Target::Bd100,
+    Target::Bd50,
+    Target::Bd25,
+    Target::Bd9,
+    Target::Bd5,
+];
 
 fn target_menu(ui: &mut egui::Ui, s: &mut Settings) {
     for t in TARGETS {
@@ -43,7 +51,12 @@ fn output_menu(ui: &mut egui::Ui, s: &mut Settings) {
         (Output::BdmvFolder, "Cartella BDMV"),
         (Output::Mkv, "File MKV (solo copia diretta)"),
     ] {
-        if ui.radio(s.output == o, l).clicked() {
+        // I menu esistono solo nella struttura di un disco.
+        let ok = o != Output::Mkv || s.mode == Mode::Movie;
+        if ui
+            .add_enabled(ok, egui::RadioButton::new(s.output == o, l))
+            .clicked()
+        {
             s.output = o;
             ui.close_menu();
         }
@@ -166,16 +179,13 @@ impl App {
                     }
                 });
                 ui.menu_button("Modalità", |ui| {
-                    let _ = ui.radio(true, "Solo il film");
-                    if ui.button("   Scegli un'altra playlist…").clicked() {
+                    self.mode_choice(ui);
+                    ui.separator();
+                    if ui.button("Scegli un'altra playlist…").clicked() {
                         self.show_all_titles = true;
                         self.tab = Tab::Disc;
                         ui.close_menu();
                     }
-                    ui.add_enabled(
-                        false,
-                        egui::RadioButton::new(false, "Disco completo con menu (in arrivo)"),
-                    );
                 });
                 ui.menu_button("Impostazioni", |ui| {
                     ui.menu_button("Codificatore", |ui| {
@@ -268,6 +278,19 @@ impl App {
         });
     }
 
+    /// Scelta tra solo film e disco completo.
+    fn mode_choice(&mut self, ui: &mut egui::Ui) {
+        for (m, label) in [
+            (Mode::Movie, "Solo il film"),
+            (Mode::FullDisc, "Disco completo con menu"),
+        ] {
+            if ui.radio(self.settings.mode == m, label).clicked() {
+                self.set_mode(m);
+                ui.close_menu();
+            }
+        }
+    }
+
     pub(crate) fn bottom_panel(&mut self, ctx: &egui::Context, report: Option<&FitReport>) {
         egui::TopBottomPanel::bottom("progress").show(ctx, |ui| {
             ui.add_space(6.0);
@@ -350,13 +373,20 @@ impl App {
             }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
+                let full_mode = self.settings.mode == Mode::FullDisc;
                 let verdict = report.map(|r| &r.verdict);
                 let needs_reencode = matches!(verdict, Some(Verdict::NeedsReencode { .. }));
-                let ready = verdict.is_some_and(|v| *v != Verdict::Impossible)
-                    && bdr_tools::missing_required(&self.tools).is_empty()
-                    && !(self.settings.output == Output::Mkv && needs_reencode);
+                let ready = if full_mode {
+                    self.full.as_ref().is_some_and(|f| f.is_ready())
+                } else {
+                    verdict.is_some_and(|v| *v != Verdict::Impossible)
+                        && bdr_tools::missing_required(&self.tools).is_empty()
+                        && !(self.settings.output == Output::Mkv && needs_reencode)
+                };
                 let busy = self.running.is_some();
-                let label = if needs_reencode {
+                let label = if full_mode {
+                    "Avvia copia completa"
+                } else if needs_reencode {
                     "Avvia ricodifica"
                 } else {
                     "Avvia copia diretta"
@@ -368,12 +398,9 @@ impl App {
                             .min_size(egui::vec2(220.0, 34.0)),
                     )
                     .clicked()
+                    && self.enqueue(report)
                 {
-                    if let Some(r) = report {
-                        if self.enqueue_current(r) {
-                            self.start_queue();
-                        }
-                    }
+                    self.start_queue();
                 }
                 if ui
                     .add_enabled(
@@ -381,12 +408,9 @@ impl App {
                         egui::Button::new("Aggiungi alla coda").min_size(egui::vec2(0.0, 34.0)),
                     )
                     .clicked()
+                    && self.enqueue(report)
                 {
-                    if let Some(r) = report {
-                        if self.enqueue_current(r) {
-                            self.notice = Some("Aggiunto alla coda.".into());
-                        }
-                    }
+                    self.notice = Some("Aggiunto alla coda.".into());
                 }
                 if waiting > 0
                     && !busy
@@ -414,10 +438,21 @@ impl App {
         });
     }
 
+    fn enqueue(&mut self, report: Option<&FitReport>) -> bool {
+        match (self.settings.mode, report) {
+            (Mode::FullDisc, _) => self.enqueue_full_disc(),
+            (Mode::Movie, Some(r)) => self.enqueue_current(r),
+            (Mode::Movie, None) => false,
+        }
+    }
+
     pub(crate) fn side_panel(&mut self, ctx: &egui::Context) {
         egui::SidePanel::right("options")
             .min_width(270.0)
             .show(ctx, |ui| {
+                ui.heading("Cosa copiare");
+                self.mode_choice(ui);
+                ui.separator();
                 let s = &mut self.settings;
                 ui.heading("Destinazione");
                 egui::ComboBox::from_id_salt("target")
@@ -436,24 +471,26 @@ impl App {
                 ui.label("Formato di uscita");
                 output_menu(ui, s);
                 ui.separator();
-                ui.label("Se serve ricodificare");
-                egui::ComboBox::from_id_salt("encoder")
-                    .selected_text(s.encoder.label())
-                    .width(240.0)
-                    .show_ui(ui, |ui| encoder_menu(ui, s, &self.tools));
-                egui::ComboBox::from_id_salt("quality")
-                    .selected_text(format!(
-                        "Qualità: {}",
-                        QUALITY_LABELS[usize::from(s.quality.min(4))]
-                    ))
-                    .width(240.0)
-                    .show_ui(ui, |ui| {
-                        for (i, l) in QUALITY_LABELS.iter().enumerate() {
-                            ui.selectable_value(&mut s.quality, i as u8, *l);
-                        }
-                    });
-                ui.checkbox(&mut s.two_pass, "Due passate (dimensione più precisa)");
-                ui.separator();
+                if s.mode == Mode::Movie {
+                    ui.label("Se serve ricodificare");
+                    egui::ComboBox::from_id_salt("encoder")
+                        .selected_text(s.encoder.label())
+                        .width(240.0)
+                        .show_ui(ui, |ui| encoder_menu(ui, s, &self.tools));
+                    egui::ComboBox::from_id_salt("quality")
+                        .selected_text(format!(
+                            "Qualità: {}",
+                            QUALITY_LABELS[usize::from(s.quality.min(4))]
+                        ))
+                        .width(240.0)
+                        .show_ui(ui, |ui| {
+                            for (i, l) in QUALITY_LABELS.iter().enumerate() {
+                                ui.selectable_value(&mut s.quality, i as u8, *l);
+                            }
+                        });
+                    ui.checkbox(&mut s.two_pass, "Due passate (dimensione più precisa)");
+                    ui.separator();
+                }
                 if ui.button("Altre impostazioni…").clicked() {
                     self.settings_draft = Some(self.settings.clone());
                 }
@@ -655,6 +692,10 @@ impl App {
     }
 
     fn disc_tab(&mut self, ui: &mut egui::Ui, report: Option<&FitReport>) {
+        if self.settings.mode == Mode::FullDisc && self.disc.is_some() {
+            self.full_disc_tab(ui);
+            return;
+        }
         let Some(disc) = &self.disc else {
             ui.add_space(40.0);
             ui.vertical_centered(|ui| {
@@ -959,7 +1000,8 @@ impl App {
                     ("3.", "Scegli la destinazione a destra (BD-50, BD-25…). La barra dice se basta una copia diretta o se serve ricodificare."),
                     ("4.", "Togli le tracce che non ti servono o usa i suggerimenti \"Applica\" per rientrare senza ricodifica."),
                     ("5.", "Premi Avvia, oppure Aggiungi alla coda per preparare più dischi e lanciarli tutti insieme."),
-                    ("6.", "In Impostazioni > Impostazioni… scegli una volta per tutte le lingue da tenere, il codificatore e le altre opzioni."),
+                    ("6.", "Per tenere anche i menu scegli \"Disco completo con menu\": poi, playlist per playlist, togli la spunta alle tracce che non vuoi."),
+                    ("7.", "In Impostazioni > Impostazioni… scegli una volta per tutte le lingue da tenere, il codificatore e le altre opzioni."),
                 ] {
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(n);

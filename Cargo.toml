@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/bdr-formats", "crates/bdr-plan", "crates/bdr-tools", "crates/bdr-job", "app"]
+members = ["crates/bdr-formats", "crates/bdr-plan", "crates/bdr-tools", "crates/bdr-job", "crates/bdr-udf", "app"]
 
 [workspace.package]
 version = "0.1.0"
