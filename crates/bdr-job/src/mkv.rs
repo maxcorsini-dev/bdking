@@ -22,6 +22,8 @@ use crate::{
 const MAX_KEYFRAME_GAP_SECS: f64 = 2.1;
 /// Quanto video si legge per misurare la distanza tra i fotogrammi chiave.
 const KEYFRAME_WINDOW_SECS: f64 = 30.0;
+/// Anticipo sul video che non vale la pena correggere: meno di un fotogramma.
+const MAX_EARLY_SECS: f64 = 0.02;
 /// Capitoli messi a intervalli regolari quando il file non ne ha.
 const AUTO_CHAPTER_SECS: f64 = 600.0;
 
@@ -790,20 +792,6 @@ pub fn rendered_subtitle_bytes(duration_secs: f64) -> u64 {
     (duration_secs * 40_000.0 / 8.0) as u64
 }
 
-/// Da dove partono i tempi di una traccia quando la legge tsMuxeR.
-enum Timing {
-    /// File scritto da FFmpeg.
-    Extracted,
-    /// Audio letto dall'MKV: tsMuxeR ignora il ritardo iniziale.
-    Copied,
-    Absolute,
-}
-
-struct ShiftTrack {
-    number: u16,
-    timing: Timing,
-}
-
 impl MkvInfo {
     pub fn open(path: &Path) -> Result<Self, String> {
         let tracks = bdr_formats::mkv::read_tracks(path).map_err(|e| e.to_string())?;
@@ -835,32 +823,6 @@ impl MkvInfo {
             .iter()
             .find(|(n, _)| *n == number)
             .map(|(_, t)| *t)
-    }
-
-    /// Spostamenti da indicare a tsMuxeR per tenere le tracce in sincrono.
-    fn shifts_ms(
-        &self,
-        video: &VideoTrack,
-        reencoded: bool,
-        spec: &[ShiftTrack],
-    ) -> Vec<(u16, i64)> {
-        // FFmpeg fa partire tutto dall'inizio del file, tsMuxeR dal primo fotogramma.
-        let zero = if reencoded {
-            self.start_secs
-        } else {
-            self.start_of(video.pid).unwrap_or(self.start_secs)
-        };
-        spec.iter()
-            .map(|t| {
-                let from = match t.timing {
-                    Timing::Extracted => self.start_secs,
-                    Timing::Copied => self.start_of(t.number).unwrap_or(zero),
-                    // I sottotitoli PGS conservano i tempi del file.
-                    Timing::Absolute => 0.0,
-                };
-                (t.number, ((from - zero) * 1000.0).round() as i64)
-            })
-            .collect()
     }
 
     /// Bitrate della ricodifica: riempire il disco non serve se il video di
@@ -985,24 +947,25 @@ impl MkvInfo {
                 })
             })
             .collect();
-        let timed: Vec<ShiftTrack> = audio
-            .iter()
-            .map(|a| ShiftTrack {
-                number: a.pid,
-                timing: match a.convert_to_ac3_kbps {
-                    Some(_) => Timing::Extracted,
-                    None => Timing::Copied,
-                },
-            })
-            .chain(subtitles.iter().map(|t| ShiftTrack {
-                number: t.pid,
-                timing: match t.text {
-                    Some(_) => Timing::Extracted,
-                    None => Timing::Absolute,
-                },
-            }))
-            .collect();
-        let shifts_ms = self.shifts_ms(&video, reencode.is_some(), &timed);
+        // FFmpeg fa partire tutto dall'inizio del file, tsMuxeR dal primo fotogramma.
+        let zero = if reencode.is_some() {
+            self.start_secs
+        } else {
+            self.start_of(video.pid).unwrap_or(self.start_secs)
+        };
+        let (mut shifts_ms, mut extract) = (Vec::new(), Vec::new());
+        for a in audio.iter().filter(|a| a.convert_to_ac3_kbps.is_none()) {
+            let delay = self.start_of(a.pid).unwrap_or(zero) - zero;
+            if delay > 0.0 {
+                shifts_ms.push((a.pid, (delay * 1000.0).round() as i64));
+            } else if delay < -MAX_EARLY_SECS {
+                extract.push(a.pid);
+            }
+        }
+        // I sottotitoli PGS conservano i tempi del file.
+        if zero > MAX_EARLY_SECS {
+            extract.extend(subtitles.iter().filter(|t| t.text.is_none()).map(|t| t.pid));
+        }
         Ok(JobSpec {
             segments: Vec::new(),
             playlist: None,
@@ -1010,6 +973,8 @@ impl MkvInfo {
                 path: self.path.clone(),
                 indexes: self.indexes.clone(),
                 shifts_ms,
+                extract,
+                trim_secs: (zero - self.start_secs).max(0.0),
                 graphics,
                 hw_decode: self.video.disc_codec().is_some()
                     && (self.video.pix_fmt == "yuv420p"

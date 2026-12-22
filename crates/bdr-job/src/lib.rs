@@ -227,9 +227,14 @@ pub struct MkvSource {
     pub path: PathBuf,
     /// Numero di traccia (usato da tsMuxeR) e indice del flusso (usato da FFmpeg).
     pub indexes: Vec<(u16, usize)>,
-    /// Spostamento in millisecondi delle tracce, che tsMuxeR fa partire tutte
-    /// insieme al video ignorando i tempi del file.
+    /// Ritardo in millisecondi delle tracce che cominciano dopo il video: tsMuxeR
+    /// le farebbe partire insieme.
     pub shifts_ms: Vec<(u16, i64)>,
+    /// Tracce da copiare ma che cominciano prima del video: tsMuxeR non sa
+    /// anticiparle, quindi le taglia FFmpeg.
+    pub extract: Vec<u16>,
+    /// Secondi da togliere all'inizio delle tracce scritte da FFmpeg.
+    pub trim_secs: f64,
     /// Misura delle immagini in cui disegnare i sottotitoli di testo.
     pub graphics: (u32, u32),
     /// Il formato è tra quelli che le schede video sanno decodificare.
@@ -394,6 +399,23 @@ pub fn audio_es_path(spec: &JobSpec, pid: u16) -> PathBuf {
 
 pub fn subtitle_path(spec: &JobSpec, pid: u16) -> PathBuf {
     spec.work_dir.join(format!("sottotitoli_{pid:04x}.srt"))
+}
+
+/// File in cui FFmpeg copia una traccia dell'MKV tagliandone l'inizio, con il
+/// nome del formato, oppure `None` se tsMuxeR la legge direttamente.
+fn extracted_path(spec: &JobSpec, pid: u16) -> Option<(PathBuf, &'static str)> {
+    if !spec.mkv.as_ref()?.extract.contains(&pid) {
+        return None;
+    }
+    let (ext, format) = match spec.audio.iter().find(|a| a.pid == pid).map(|a| a.codec) {
+        Some(AudioCodec::Eac3) => ("ec3", "eac3"),
+        Some(AudioCodec::TrueHd) => ("thd", "truehd"),
+        Some(AudioCodec::Dts | AudioCodec::DtsHd) => ("dts", "dts"),
+        Some(_) => ("ac3", "ac3"),
+        None => ("sup", "sup"),
+    };
+    let name = format!("traccia_{pid:04x}.{ext}");
+    Some((spec.work_dir.join(name), format))
 }
 
 /// Opzioni dell'encoder per un flusso conforme allo standard Blu-ray.
@@ -731,6 +753,12 @@ pub fn tsmuxer_meta(spec: &JobSpec) -> String {
                 "A_AC3, \"{}\"{lang}",
                 path_str(&audio_es_path(spec, a.pid))
             ));
+        } else if let Some((path, _)) = extracted_path(spec, a.pid) {
+            lines.push(format!(
+                "{}, \"{}\"{lang}",
+                tsmuxer_codec_audio(a.codec),
+                path_str(&path)
+            ));
         } else {
             lines.push(format!(
                 "{}, {sources}, track={}{lang}",
@@ -760,6 +788,10 @@ pub fn tsmuxer_meta(spec: &JobSpec) -> String {
             ));
             continue;
         }
+        if let Some((path, _)) = extracted_path(spec, sub.pid) {
+            lines.push(format!("S_HDMV/PGS, \"{}\"{lang}", path_str(&path)));
+            continue;
+        }
         lines.push(format!("S_HDMV/PGS, {sources}, track={}{lang}", sub.pid));
     }
     lines.join("\n") + "\n"
@@ -768,6 +800,24 @@ pub fn tsmuxer_meta(spec: &JobSpec) -> String {
 /// Converte audio e sottotitoli di un MKV leggendo il file una volta sola.
 fn mkv_conversion_step(spec: &JobSpec) -> Option<Step> {
     let mut outputs = Vec::new();
+    let trim_secs = spec.mkv.as_ref().map_or(0.0, |m| m.trim_secs);
+    let trim = if trim_secs > 0.0 {
+        vec![s("-ss"), format!("{trim_secs:.3}")]
+    } else {
+        Vec::new()
+    };
+    let copied = spec
+        .audio
+        .iter()
+        .filter(|a| a.convert_to_ac3_kbps.is_none());
+    let pgs = spec.subtitles.iter().filter(|t| t.text.is_none());
+    for pid in copied.map(|a| a.pid).chain(pgs.map(|t| t.pid)) {
+        if let Some((path, format)) = extracted_path(spec, pid) {
+            outputs.extend([s("-map"), pid_map(spec, pid), s("-c"), s("copy")]);
+            outputs.extend(trim.clone());
+            outputs.extend([s("-f"), s(format), path_str(&path)]);
+        }
+    }
     for t in &spec.audio {
         let Some(kbps) = t.convert_to_ac3_kbps else {
             continue;
@@ -778,6 +828,7 @@ fn mkv_conversion_step(spec: &JobSpec) -> Option<Step> {
         outputs.extend([s("-af"), s("aresample=async=1:first_pts=0")]);
         outputs.extend([s("-c:a"), s("ac3"), s("-b:a"), format!("{kbps}k")]);
         outputs.extend([s("-ar"), s("48000"), s("-ac"), s(t.ac3_channels(kbps))]);
+        outputs.extend(trim.clone());
         outputs.extend([s("-f"), s("ac3"), path_str(&audio_es_path(spec, t.pid))]);
     }
     for t in &spec.subtitles {
@@ -787,6 +838,7 @@ fn mkv_conversion_step(spec: &JobSpec) -> Option<Step> {
             None => continue,
         };
         outputs.extend([s("-map"), pid_map(spec, t.pid), s("-c:s"), s(codec)]);
+        outputs.extend(trim.clone());
         outputs.extend([s("-f"), s("srt"), path_str(&subtitle_path(spec, t.pid))]);
     }
     if outputs.is_empty() {
@@ -795,7 +847,7 @@ fn mkv_conversion_step(spec: &JobSpec) -> Option<Step> {
     let mut args = ffmpeg_common(spec);
     args.extend(outputs);
     Some(Step {
-        label: s("Conversione di audio e sottotitoli"),
+        label: s("Preparazione di audio e sottotitoli"),
         tool: Tool::Ffmpeg,
         args,
         progress: ProgressKind::Ffmpeg {
