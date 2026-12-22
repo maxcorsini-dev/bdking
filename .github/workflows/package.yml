@@ -16,9 +16,11 @@ jobs:
           - os: windows-latest
             platform: windows
             formats: nsis
+          # Solo .deb: l'AppImage prova a ricollegare le librerie degli strumenti
+          # inclusi (tsMuxeR, MKVToolNix) e fallisce.
           - os: ubuntu-latest
             platform: linux
-            formats: deb,appimage
+            formats: deb
           - os: macos-latest
             platform: macos
             formats: dmg
