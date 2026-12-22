@@ -764,6 +764,11 @@ pub fn disc_bytes(kind: MkvTrackType, file_bytes: u64) -> u64 {
     (file_bytes as f64 * overhead) as u64
 }
 
+/// Peso stimato di tabelle, indici e struttura del disco, misurato sulle ISO di prova.
+pub fn structure_bytes(duration_secs: f64) -> u64 {
+    (duration_secs * 150_000.0 / 8.0) as u64
+}
+
 /// Peso stimato di una traccia di testo disegnata come immagini PGS.
 pub fn rendered_subtitle_bytes(duration_secs: f64) -> u64 {
     (duration_secs * 40_000.0 / 8.0) as u64

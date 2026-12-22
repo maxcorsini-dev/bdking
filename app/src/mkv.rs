@@ -9,7 +9,8 @@ use bdr_formats::mkv::MkvTrackType;
 use bdr_formats::ts::Progress;
 use bdr_formats::Codec;
 use bdr_job::mkv::{
-    disc_bytes, rendered_subtitle_bytes, MkvChoices, MkvInfo, Severity, SubtitleKind,
+    disc_bytes, rendered_subtitle_bytes, structure_bytes, MkvChoices, MkvInfo, Severity,
+    SubtitleKind,
 };
 use bdr_job::{Encoder, Reencode, VideoTrack};
 use bdr_plan::fit::{FitReport, TrackKind, Verdict};
@@ -263,6 +264,15 @@ impl App {
                 out.push(u);
             }
         }
+        // Zero non è mai un numero di traccia valido.
+        out.push(mk(
+            Some(0),
+            TrackKind::Other,
+            "Struttura del disco".into(),
+            None,
+            structure_bytes(info.duration_secs),
+            None,
+        ));
         for t in &mut out {
             let old = self.tracks.iter().find(|o| o.track.pid == t.track.pid);
             if let Some(old) = old {
