@@ -187,8 +187,12 @@ pub enum ProgressKind {
     /// tsMuxeR stampa righe come `42.1% complete`.
     TsMuxer,
     /// Gli encoder di rigaya (NVEncC, QSVEncC, VCEEncC) stampano righe come
-    /// `[42.1%] 1234 frames: ...`.
-    Percent,
+    /// `[42.1%] 1234 frames: ...`, oppure solo `1234 frames: ...` quando non
+    /// conoscono la durata (come con l'elenco ffconcat): allora l'avanzamento
+    /// si calcola sui fotogrammi attesi.
+    Frames {
+        total_frames: u64,
+    },
     None,
 }
 
@@ -375,6 +379,18 @@ pub fn encoder_params(
     (s(key), p.join(":"))
 }
 
+/// Fotogrammi attesi del titolo, per l'avanzamento degli encoder su scheda video.
+pub fn expected_frames(spec: &JobSpec) -> u64 {
+    let fps = match spec.video.fps.as_deref() {
+        Some("23.976") => 24000.0 / 1001.0,
+        Some("29.97") => 30000.0 / 1001.0,
+        Some("59.94") => 60000.0 / 1001.0,
+        Some(f) => f.parse::<f64>().unwrap_or(24000.0 / 1001.0),
+        None => 24000.0 / 1001.0,
+    };
+    (spec.duration_secs * fps).round() as u64
+}
+
 /// Comando per NVEncC, QSVEncC o VCEEncC: leggono l'elenco `ffconcat` con
 /// libavformat e scrivono il video grezzo per tsMuxeR.
 pub fn gpu_encoder_args(spec: &JobSpec, r: &Reencode) -> Vec<String> {
@@ -391,8 +407,15 @@ pub fn gpu_encoder_args(spec: &JobSpec, r: &Reencode) -> Vec<String> {
     } else {
         40_000.min(r.video_kbps * 2).max(r.video_kbps)
     };
+    // NVEnc decodifica sulla scheda (NVDEC): un 4K HEVC 10 bit sul processore
+    // rallenta molto. Gli altri leggono con il decoder software.
+    let reader = if r.encoder == Encoder::NvEnc {
+        "--avhw"
+    } else {
+        "--avsw"
+    };
     let mut a = vec![
-        s("--avsw"),
+        s(reader),
         s("--input-format"),
         s("concat"),
         s("--input-option"),
@@ -603,7 +626,9 @@ pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
             label: format!("Ricodifica video con {}", r.encoder.name()),
             tool: r.encoder.tool(),
             args: gpu_encoder_args(spec, r),
-            progress: ProgressKind::Percent,
+            progress: ProgressKind::Frames {
+                total_frames: expected_frames(spec),
+            },
             weight: 1.0,
             write_files: concat.clone(),
         });
@@ -856,8 +881,14 @@ mod tests {
         assert_eq!(steps.len(), 3);
         let a = steps[0].args.join(" ");
         assert_eq!(steps[0].tool, Tool::NvEncC);
-        assert_eq!(steps[0].progress, ProgressKind::Percent);
-        assert!(a.contains("--avsw --input-format concat --input-option safe:0 -i"));
+        // 8400 s a 23.976 fps.
+        assert_eq!(
+            steps[0].progress,
+            ProgressKind::Frames {
+                total_frames: 201_399
+            }
+        );
+        assert!(a.contains("--avhw --input-format concat --input-option safe:0 -i"));
         assert!(a.contains("-c hevc --vbr 42000"));
         assert!(a.contains("--multipass 2pass-full"));
         assert!(a.contains("--output-depth 10"));

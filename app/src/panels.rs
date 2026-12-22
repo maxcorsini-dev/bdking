@@ -313,9 +313,37 @@ impl App {
                     None if done_jobs > 0 && waiting == 0 => 1.0,
                     None => 0.0,
                 };
+                if let Some(s) = &snap {
+                    let mut parts = Vec::new();
+                    if let Some(f) = s.fps {
+                        parts.push(format!("{f:.1} fps"));
+                    }
+                    parts.push(format!("trascorso {}", fmt_duration(s.step_elapsed_secs)));
+                    if let Some(r) = s.step_remaining_secs {
+                        parts.push(format!("mancano circa {}", fmt_duration(r)));
+                    }
+                    ui.label("");
+                    ui.label(egui::RichText::new(parts.join("   ·   ")).strong());
+                    ui.end_row();
+                }
                 ui.label("Totale:");
                 ui.add(egui::ProgressBar::new(overall as f32).show_percentage());
                 ui.end_row();
+                if let Some(s) = &snap {
+                    let mut txt = format!("trascorso {}", fmt_duration(s.job_elapsed_secs));
+                    if let Some(r) = s.job_remaining_secs {
+                        txt.push_str(&format!(
+                            "   ·   fine prevista tra circa {}",
+                            fmt_duration(r)
+                        ));
+                        if waiting > 0 {
+                            txt.push_str(&format!(" (più {waiting} lavori in coda)"));
+                        }
+                    }
+                    ui.label("");
+                    ui.label(egui::RichText::new(txt).strong());
+                    ui.end_row();
+                }
             });
             if let Some(n) = &self.notice {
                 ui.colored_label(space_bar::OK, n);

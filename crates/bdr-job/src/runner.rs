@@ -6,6 +6,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Instant;
 
 use crate::{ProgressKind, Step};
 
@@ -30,6 +31,13 @@ struct Inner {
     /// Avanzamento del passo corrente, da 0 a 1.
     step_fraction: f64,
     weights: Vec<f64>,
+    /// Ultima riga di avanzamento del programma (fotogrammi, velocità, tempo restante).
+    detail: String,
+    /// Ultima soglia del 5% scritta nel registro.
+    logged_step: u32,
+    fps: Option<f64>,
+    step_started: Instant,
+    job_started: Instant,
     log: Vec<String>,
     outcome: Outcome,
 }
@@ -43,6 +51,15 @@ pub struct Snapshot {
     /// Avanzamento complessivo pesato, da 0 a 1.
     pub overall: f64,
     pub outcome: Outcome,
+    pub detail: String,
+    /// Fotogrammi al secondo del passo corrente, se il programma li indica.
+    pub fps: Option<f64>,
+    pub step_elapsed_secs: f64,
+    pub job_elapsed_secs: f64,
+    /// Stima del tempo che manca al passo corrente.
+    pub step_remaining_secs: Option<f64>,
+    /// Stima del tempo che manca a tutto il lavoro.
+    pub job_remaining_secs: Option<f64>,
 }
 
 impl JobState {
@@ -54,6 +71,11 @@ impl JobState {
                 step_label: String::new(),
                 step_fraction: 0.0,
                 weights,
+                detail: String::new(),
+                logged_step: 0,
+                fps: None,
+                step_started: Instant::now(),
+                job_started: Instant::now(),
                 log: Vec::new(),
                 outcome: Outcome::Running,
             }),
@@ -77,6 +99,15 @@ impl JobState {
             step_fraction: i.step_fraction,
             overall,
             outcome: i.outcome.clone(),
+            detail: i.detail.clone(),
+            fps: i.fps,
+            step_elapsed_secs: i.step_started.elapsed().as_secs_f64(),
+            job_elapsed_secs: i.job_started.elapsed().as_secs_f64(),
+            step_remaining_secs: remaining_secs(
+                i.step_fraction,
+                i.step_started.elapsed().as_secs_f64(),
+            ),
+            job_remaining_secs: remaining_secs(overall, i.job_started.elapsed().as_secs_f64()),
         }
     }
 
@@ -105,6 +136,27 @@ impl JobState {
     }
 }
 
+/// Velocità in fotogrammi al secondo da una riga di FFmpeg (`fps=23.9`) o
+/// degli encoder di rigaya (`... frames: 95.2 fps, ...`).
+pub fn parse_fps(line: &str) -> Option<f64> {
+    let line = line.trim();
+    if let Some(v) = line.strip_prefix("fps=") {
+        return v.trim().parse().ok().filter(|f: &f64| *f > 0.0);
+    }
+    let (before, _) = line.split_once(" fps")?;
+    before
+        .rsplit([' ', ':'])
+        .next()?
+        .parse()
+        .ok()
+        .filter(|f: &f64| *f > 0.0)
+}
+
+/// Tempo che manca, stimato da quanto è passato e da quanto è fatto.
+pub fn remaining_secs(fraction: f64, elapsed_secs: f64) -> Option<f64> {
+    (fraction > 0.001 && fraction < 1.0).then(|| elapsed_secs * (1.0 - fraction) / fraction)
+}
+
 /// Interpreta una riga di uscita e restituisce l'avanzamento del passo, se presente.
 pub fn parse_progress(kind: &ProgressKind, line: &str) -> Option<f64> {
     match kind {
@@ -112,10 +164,15 @@ pub fn parse_progress(kind: &ProgressKind, line: &str) -> Option<f64> {
             let us: f64 = line.strip_prefix("out_time_us=")?.trim().parse().ok()?;
             Some(us / 1e6 / duration_secs)
         }
-        ProgressKind::Percent => {
-            let rest = line.trim_start().strip_prefix('[')?;
-            let pct = rest.split_once("%]")?.0;
-            Some(pct.trim().parse::<f64>().ok()? / 100.0)
+        ProgressKind::Frames { total_frames } => {
+            let line = line.trim_start();
+            if let Some(rest) = line.strip_prefix('[') {
+                let pct = rest.split_once("%]")?.0;
+                return Some(pct.trim().parse::<f64>().ok()? / 100.0);
+            }
+            let (count, _) = line.split_once(" frames")?;
+            let frames: f64 = count.trim().parse().ok()?;
+            Some(frames / (*total_frames).max(1) as f64)
         }
         ProgressKind::TsMuxer => {
             let pct = line.trim().strip_suffix("% complete")?;
@@ -167,6 +224,10 @@ fn run_all(steps: &[Step], st: &Arc<JobState>, priority: Priority) -> Outcome {
             i.step_index = idx;
             i.step_label = step.label.clone();
             i.step_fraction = 0.0;
+            i.detail.clear();
+            i.logged_step = 0;
+            i.fps = None;
+            i.step_started = Instant::now();
         }
         for (path, content) in &step.write_files {
             if let Some(dir) = path.parent() {
@@ -304,8 +365,22 @@ fn handle_line(st: &JobState, kind: &ProgressKind, line: &[u8]) {
         return;
     }
     let text = String::from_utf8_lossy(line);
+    if let Some(fps) = parse_fps(&text) {
+        st.inner.lock().unwrap().fps = Some(fps);
+    }
     if let Some(f) = parse_progress(kind, &text) {
         st.set_fraction(f);
+        if matches!(kind, ProgressKind::Frames { .. }) {
+            // Nel registro una riga ogni 5%, così si vede che il lavoro avanza.
+            let mut i = st.inner.lock().unwrap();
+            i.detail = text.trim().to_string();
+            let step = (f * 20.0).floor() as u32;
+            if step > i.logged_step {
+                i.logged_step = step;
+                drop(i);
+                st.log(text.trim().to_string());
+            }
+        }
         return;
     }
     // Le altre righe di -progress (frame=, fps=...) non servono nel registro.
@@ -338,15 +413,23 @@ mod tests {
 
     #[test]
     fn parses_rigaya_progress() {
-        let k = ProgressKind::Percent;
+        let k = ProgressKind::Frames { total_frames: 2000 };
+        let line = "[25.0%] 3000 frames: 95.2 fps, 41000 kb/s, remain 0:10:00";
+        assert_eq!(parse_progress(&k, line), Some(0.25));
         assert_eq!(
-            parse_progress(
-                &k,
-                "[25.0%] 3000 frames: 95.2 fps, 41000 kb/s, remain 0:10:00"
-            ),
+            parse_progress(&k, "500 frames: 95.2 fps, 41000 kb/s"),
             Some(0.25)
         );
         assert_eq!(parse_progress(&k, "NVEncC (x64) 8.0"), None);
+        assert_eq!(parse_fps(line), Some(95.2));
+        assert_eq!(parse_fps("fps=23.98"), Some(23.98));
+        assert_eq!(parse_fps("frame=100"), None);
+    }
+
+    #[test]
+    fn remaining_time_from_elapsed() {
+        assert_eq!(remaining_secs(0.25, 600.0), Some(1800.0));
+        assert_eq!(remaining_secs(0.0, 600.0), None);
     }
 
     #[test]

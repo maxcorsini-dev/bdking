@@ -672,6 +672,7 @@ impl App {
         };
         let pl_video = title.playlist.streams().and_then(|s| s.video.first());
         let uhd = pl_video.is_some_and(|v| v.is_uhd());
+        let interlaced = pl_video.is_some_and(|v| matches!(v.video_format, Some(1 | 2 | 4)));
         let fps = pl_video
             .and_then(|v| v.frame_rate)
             .and_then(bdr_formats::frame_rate_str)
@@ -718,7 +719,8 @@ impl App {
                     preset: bdr_job::X26X_PRESETS[usize::from(s.quality.min(4))].to_string(),
                     hdr,
                     resize_720: s.resize_720,
-                    deinterlace: s.deinterlace,
+                    // Solo per le sorgenti interlacciate (480i, 576i, 1080i).
+                    deinterlace: s.deinterlace && interlaced,
                     quality: s.quality,
                 })
             }
