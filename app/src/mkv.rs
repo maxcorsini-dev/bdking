@@ -293,20 +293,20 @@ impl App {
 
     fn mkv_choices(&self, m: &MkvFile, report: &FitReport, out_path: PathBuf) -> MkvChoices {
         let s = &self.settings;
-        let kept = |kind: TrackKind| {
-            self.tracks
-                .iter()
-                .filter(move |t| t.track.kind == kind && t.track.keep)
-        };
         let base = s
             .work_dir
             .clone()
             .unwrap_or_else(|| out_path.parent().unwrap_or(&out_path).to_path_buf());
         MkvChoices {
-            audio: kept(TrackKind::Audio)
+            audio: self
+                .kept_audio()
+                .into_iter()
                 .map(|t| (t.track.pid, t.track.convert_kbps))
                 .collect(),
-            subtitles: kept(TrackKind::Subtitle).map(|t| t.track.pid).collect(),
+            subtitles: self
+                .kept(TrackKind::Subtitle)
+                .map(|t| t.track.pid)
+                .collect(),
             fits: matches!(report.verdict, Verdict::Fits { .. }),
             available_kbps: report.available_video_kbps(m.info.duration_secs),
             force_reencode: m.force_reencode,

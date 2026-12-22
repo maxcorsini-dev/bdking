@@ -256,6 +256,7 @@ pub struct JobSpec {
     pub video: VideoTrack,
     /// Altri flussi video da tenere nella copia diretta (es. layer Dolby Vision).
     pub extra_video_pids: Vec<u16>,
+    /// La prima è quella che parte da sola.
     pub audio: Vec<AudioTrack>,
     pub subtitles: Vec<SubtitleTrack>,
     pub reencode: Option<Reencode>,
@@ -741,13 +742,16 @@ pub fn tsmuxer_meta(spec: &JobSpec) -> String {
         }
     }
 
-    for a in &spec.audio {
+    for (i, a) in spec.audio.iter().enumerate() {
         let lang = a
             .language
             .as_deref()
             .map(|l| format!(", lang={l}"))
             .unwrap_or_default();
-        let lang = lang + &timeshift(spec, a.pid);
+        // Con `default` il disco imposta la traccia all'avvio: senza, il lettore
+        // sceglierebbe in base alla sua lingua preferita.
+        let default = if i == 0 { ", default" } else { "" };
+        let lang = lang + &timeshift(spec, a.pid) + default;
         if a.convert_to_ac3_kbps.is_some() {
             lines.push(format!(
                 "A_AC3, \"{}\"{lang}",
@@ -1034,6 +1038,10 @@ pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
             for t in &spec.subtitles {
                 a.extend([s("-map"), pid_map(spec, t.pid)]);
             }
+            if !spec.audio.is_empty() {
+                a.extend([s("-disposition:a"), s("0")]);
+                a.extend([s("-disposition:a:0"), s("default")]);
+            }
             a.extend([
                 s("-c"),
                 s("copy"),
@@ -1194,7 +1202,10 @@ mod tests {
         let src = "\"/src/BDMV/PLAYLIST/00800.mpls\"";
         assert_eq!(lines[1], format!("V_MPEGH/ISO/HEVC, {src}, track=4113"));
         assert_eq!(lines[2], format!("V_MPEGH/ISO/HEVC, {src}, track=4117"));
-        assert_eq!(lines[3], format!("A_AC3, {src}, track=4352, lang=eng"));
+        assert_eq!(
+            lines[3],
+            format!("A_AC3, {src}, track=4352, lang=eng, default")
+        );
         assert_eq!(
             lines[4],
             format!("A_AC3, \"{}\", lang=ita", work("audio_1101.ac3"))

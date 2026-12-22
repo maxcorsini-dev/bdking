@@ -122,6 +122,23 @@ fn compatible_mkv_becomes_a_playable_iso() {
     assert!(info.video.issues().is_empty(), "{:?}", info.video.issues());
     assert!(!info.audio[0].must_convert() && info.audio[1].must_convert());
 
+    // La traccia italiana, seconda nel file, diventa quella di partenza.
+    let mut c = choices(&info, &dir, Output::BdmvFolder);
+    c.audio.reverse();
+    run(&info, &c);
+    let (disc, _, _) = read_disc(&c.out_path);
+    let audio = &disc.titles[0].playlist.streams().unwrap().audio;
+    assert_eq!(audio[0].language.as_deref(), Some("ita"));
+    let objects = std::fs::read(c.out_path.join("BDMV/MovieObject.bdmv")).unwrap();
+    println!("MovieObject: {objects:02x?}");
+    // Comando SetStream con valori immediati: audio attivo, traccia 1.
+    assert!(
+        objects
+            .windows(8)
+            .any(|w| w[0] == 0x51 && w[3] == 0x01 && w[4..6] == [0x80, 0x01]),
+        "il disco non imposta la traccia audio"
+    );
+
     let c = choices(&info, &dir, Output::Iso);
     run(&info, &c);
     let iso = format!("bluray:{}", c.out_path.display());

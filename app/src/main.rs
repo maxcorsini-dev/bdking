@@ -132,6 +132,8 @@ struct App {
     full: Option<FullDisc>,
     /// Tracce tolte dal progetto aperto, da applicare quando il disco è letto.
     pending_removed: Option<Removed>,
+    /// Traccia audio scelta a mano per l'avvio del film.
+    default_audio: Option<u16>,
     /// Scelte del progetto aperto, da applicare quando arrivano le tracce.
     pending_choices: Option<Vec<TrackChoice>>,
     settings: Settings,
@@ -168,6 +170,7 @@ impl App {
             full: None,
             pending_removed: None,
             pending_choices: None,
+            default_audio: None,
             saved_settings: settings.clone(),
             settings,
             settings_draft: None,
@@ -194,7 +197,36 @@ impl App {
         self.mkv = None;
         self.full = None;
         self.measured = None;
+        self.default_audio = None;
         self.tracks.clear();
+    }
+
+    /// Traccia audio con cui parte il film: quella scelta, se è ancora tenuta,
+    /// altrimenti quella nella lingua preferita.
+    fn default_audio(&self) -> Option<u16> {
+        let kept: Vec<_> = self.kept(TrackKind::Audio).collect();
+        if let Some(p) = self.default_audio {
+            if kept.iter().any(|t| t.track.pid == p) {
+                return Some(p);
+            }
+        }
+        let langs: Vec<_> = kept.iter().map(|t| t.track.language.clone()).collect();
+        let i = settings::pick_default(&langs, &self.settings.audio_langs)?;
+        Some(kept[i].track.pid)
+    }
+
+    fn kept(&self, kind: TrackKind) -> impl Iterator<Item = &UiTrack> {
+        self.tracks
+            .iter()
+            .filter(move |t| t.track.kind == kind && t.track.keep)
+    }
+
+    /// Audio da mettere nel risultato, con quello predefinito per primo.
+    fn kept_audio(&self) -> Vec<&UiTrack> {
+        let first = self.default_audio();
+        let mut v: Vec<_> = self.kept(TrackKind::Audio).collect();
+        v.sort_by_key(|t| Some(t.track.pid) != first);
+        v
     }
 
     /// Cosa si copia: da un MKV c'è solo il film.
@@ -259,6 +291,7 @@ impl App {
 
     fn select_title(&mut self, i: usize) {
         self.selected_title = i;
+        self.default_audio = None;
         if let Some(a) = self.analysis.take() {
             a.progress.cancel.store(true, Ordering::Relaxed);
         }
@@ -553,6 +586,7 @@ impl App {
         Some(Project {
             disc,
             title,
+            default_audio: self.default_audio,
             force_reencode: self.mkv.as_ref().is_some_and(|m| m.force_reencode),
             tracks: self
                 .tracks
@@ -616,6 +650,7 @@ impl App {
                 self.select_title(i);
             }
         }
+        self.default_audio = p.default_audio;
     }
 
     // ---- Lavori e coda ----
@@ -881,11 +916,6 @@ impl App {
                     .into(),
             ),
         };
-        let kept = |kind: TrackKind| {
-            self.tracks
-                .iter()
-                .filter(move |t| t.track.kind == kind && t.track.keep)
-        };
         let base = s
             .work_dir
             .clone()
@@ -904,8 +934,13 @@ impl App {
                 fps,
                 uhd,
             },
-            extra_video_pids: kept(TrackKind::ExtraVideo).map(|t| t.track.pid).collect(),
-            audio: kept(TrackKind::Audio)
+            extra_video_pids: self
+                .kept(TrackKind::ExtraVideo)
+                .map(|t| t.track.pid)
+                .collect(),
+            audio: self
+                .kept_audio()
+                .into_iter()
                 .map(|t| AudioTrack {
                     pid: t.track.pid,
                     codec: audio_codec(t.codec),
@@ -914,7 +949,8 @@ impl App {
                     channels: None,
                 })
                 .collect(),
-            subtitles: kept(TrackKind::Subtitle)
+            subtitles: self
+                .kept(TrackKind::Subtitle)
                 .map(|t| SubtitleTrack {
                     pid: t.track.pid,
                     language: t.track.language.clone(),

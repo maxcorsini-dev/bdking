@@ -858,14 +858,17 @@ impl App {
         ui.heading("Tracce");
         let total = report.map(|r| r.original_bytes).unwrap_or(0).max(1);
         let kbps = self.settings.ac3_kbps;
+        let default_audio = self.default_audio();
+        let mut chosen = None;
         egui::ScrollArea::vertical()
             .id_salt("tracks")
             .show(ui, |ui| {
                 egui::Grid::new("tracks_grid")
                     .striped(true)
-                    .num_columns(6)
+                    .num_columns(7)
                     .show(ui, |ui| {
                         ui.strong("Tieni");
+                        ui.strong("All'avvio");
                         ui.strong("Tipo");
                         ui.strong("Lingua");
                         ui.strong("Formato");
@@ -878,6 +881,19 @@ impl App {
                             let fixed = tr.kind == TrackKind::Video
                                 || (tr.kind == TrackKind::Other && tr.pid == 0);
                             ui.add_enabled(!fixed, egui::Checkbox::without_text(&mut tr.keep));
+                            if tr.kind == TrackKind::Audio {
+                                let on = default_audio == Some(tr.pid);
+                                let radio = egui::RadioButton::new(on, "");
+                                if ui
+                                    .add_enabled(tr.keep, radio)
+                                    .on_hover_text("Il film parte con questa traccia audio.")
+                                    .clicked()
+                                {
+                                    chosen = Some(tr.pid);
+                                }
+                            } else {
+                                ui.label("");
+                            }
                             let (kind, color) = match tr.kind {
                                 TrackKind::Video | TrackKind::ExtraVideo => {
                                     ("Video", space_bar::VIDEO)
@@ -919,6 +935,9 @@ impl App {
                         }
                     });
             });
+        if chosen.is_some() {
+            self.default_audio = chosen;
+        }
     }
 
     /// Suggerimenti per rientrare nel disco: lingue preferite e audio HD in Dolby Digital.

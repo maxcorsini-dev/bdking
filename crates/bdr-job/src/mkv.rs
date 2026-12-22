@@ -753,7 +753,8 @@ impl MkvSubtitle {
 /// Scelte dell'utente per creare il disco.
 #[derive(Debug, Clone)]
 pub struct MkvChoices {
-    /// Numero di traccia e, se va convertita, velocità del Dolby Digital.
+    /// Numero di traccia e, se va convertita, velocità del Dolby Digital. L'ordine è
+    /// quello del disco: la prima parte da sola.
     pub audio: Vec<(u16, Option<u32>)>,
     pub subtitles: Vec<u16>,
     /// Il disco è abbastanza grande per il video com'è.
@@ -910,11 +911,11 @@ impl MkvInfo {
         };
         // Anche sui dischi 4K i sottotitoli sono immagini a 1080p.
         let graphics = if h >= 1080 { (1920, 1080) } else { (w, h) };
-        let audio: Vec<AudioTrack> = self
+        let audio: Vec<AudioTrack> = c
             .audio
             .iter()
-            .filter_map(|a| {
-                let (_, kbps) = c.audio.iter().find(|(n, _)| *n == a.number)?;
+            .filter_map(|(number, kbps)| {
+                let a = self.audio.iter().find(|a| a.number == *number)?;
                 Some(AudioTrack {
                     pid: a.number,
                     codec: match a.disc_codec {
@@ -1176,7 +1177,7 @@ mod tests {
             "{meta}"
         );
         assert!(
-            meta.contains("A_DTS, \"/v/film.mkv\", track=9, lang=eng, timeshift=1500ms"),
+            meta.contains("A_DTS, \"/v/film.mkv\", track=9, lang=eng, timeshift=1500ms\n"),
             "{meta}"
         );
         assert!(meta.contains("S_TEXT/UTF8, "), "{meta}");

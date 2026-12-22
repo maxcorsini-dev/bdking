@@ -196,6 +196,9 @@ pub struct Project {
     /// Tracce tolte nella copia del disco completo, per clip.
     #[serde(default)]
     pub removed: bdr_formats::edit::Removed,
+    /// Traccia audio scelta per l'avvio; senza, si sceglie in base alle lingue.
+    #[serde(default)]
+    pub default_audio: Option<u16>,
     /// Ricodifica il video di un MKV anche se si potrebbe copiare.
     #[serde(default)]
     pub force_reencode: bool,
@@ -307,6 +310,19 @@ pub fn pick_tracks(
         .collect()
 }
 
+/// Traccia audio con cui parte il film, tra quelle tenute: la prima nella lingua
+/// preferita, o in mancanza la prima in assoluto. Restituisce la posizione.
+pub fn pick_default(langs: &[Option<String>], wanted: &[String]) -> Option<usize> {
+    wanted
+        .iter()
+        .find_map(|w| {
+            langs
+                .iter()
+                .position(|l| l.as_deref().map(normalize_lang) == Some(w))
+        })
+        .or((!langs.is_empty()).then_some(0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,6 +343,16 @@ mod tests {
             pick_tracks(&langs, &wanted, false, false),
             [false, false, true, true, true, false]
         );
+    }
+
+    #[test]
+    fn film_starts_in_the_preferred_language() {
+        let langs = l(&["fre", "fre", "ita"]);
+        let wanted = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(pick_default(&langs, &wanted(&["ita", "fra"])), Some(2));
+        assert_eq!(pick_default(&langs, &wanted(&["eng", "fra"])), Some(0));
+        assert_eq!(pick_default(&langs, &[]), Some(0));
+        assert_eq!(pick_default(&[], &wanted(&["ita"])), None);
     }
 
     #[test]

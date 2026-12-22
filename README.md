@@ -54,6 +54,14 @@ cargo run -p bdking
 Su Linux la finestra di scelta cartella usa il portale XDG del desktop
 (`xdg-desktop-portal`), presente nelle distribuzioni moderne.
 
+## Audio predefinito
+
+Nella tabella delle tracce la colonna "All'avvio" indica l'audio con cui parte il
+film. Senza una scelta, bdking usa la prima traccia nella lingua preferita delle
+impostazioni. Quella traccia diventa la prima del disco e il disco la imposta
+all'avvio, così non decide la lingua del lettore. Non vale per la copia del
+disco completo, dove decidono i menu originali.
+
 ## Disco completo con menu
 
 In questa modalità ogni file del disco viene copiato com'è. Fanno eccezione i
