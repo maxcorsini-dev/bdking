@@ -14,11 +14,13 @@ pub mod full_disc;
 pub mod hdr;
 pub mod mkv;
 pub mod runner;
+pub mod startup;
 
 use std::path::{Path, PathBuf};
 
 use bdr_tools::Tool;
 use serde::{Deserialize, Serialize};
+use startup::{StartSubtitles, StartupFix};
 
 pub use hdr::HdrMeta;
 
@@ -90,6 +92,9 @@ pub struct SubtitleTrack {
     /// Presente se sono testo e non immagini PGS.
     #[serde(default)]
     pub text: Option<TextSubtitle>,
+    /// Traduce solo scritte e battute in altre lingue: si vede da subito.
+    #[serde(default)]
+    pub forced: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -295,6 +300,8 @@ pub struct Step {
     pub weight: f64,
     /// File da scrivere prima di eseguire il passo (es. il `.meta` di tsMuxeR).
     pub write_files: Vec<(PathBuf, String)>,
+    /// Correzione da fare al disco quando il programma ha finito.
+    pub startup: Option<StartupFix>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -801,6 +808,20 @@ pub fn tsmuxer_meta(spec: &JobSpec) -> String {
     lines.join("\n") + "\n"
 }
 
+/// Sottotitoli visibili all'avvio: solo i forzati nella lingua dell'audio.
+fn start_subtitles(spec: &JobSpec) -> StartSubtitles {
+    let language = spec.audio.first().and_then(|a| a.language.as_ref());
+    let forced = spec
+        .subtitles
+        .iter()
+        .position(|t| t.forced && t.language.as_ref() == language);
+    match forced {
+        Some(i) => StartSubtitles::Shown(i as u16 + 1),
+        None if spec.subtitles.is_empty() => StartSubtitles::None,
+        None => StartSubtitles::Hidden,
+    }
+}
+
 /// Converte audio e sottotitoli di un MKV leggendo il file una volta sola.
 fn mkv_conversion_step(spec: &JobSpec) -> Option<Step> {
     let mut outputs = Vec::new();
@@ -859,6 +880,7 @@ fn mkv_conversion_step(spec: &JobSpec) -> Option<Step> {
         },
         weight: 0.1,
         write_files: Vec::new(),
+        startup: None,
     })
 }
 
@@ -887,6 +909,7 @@ pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
             },
             weight: 1.0,
             write_files: concat.clone(),
+            startup: None,
         });
     } else if let Some(r) = &spec.reencode {
         let out = video_es_path(spec);
@@ -970,6 +993,7 @@ pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
                 progress: ProgressKind::Ffmpeg { duration_secs: dur },
                 weight: if first_of_two { 0.6 } else { 1.0 },
                 write_files: concat.clone(),
+                startup: None,
             });
         }
     }
@@ -1010,6 +1034,7 @@ pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
                 progress: ProgressKind::Ffmpeg { duration_secs: dur },
                 weight: 0.05,
                 write_files: concat.clone(),
+                startup: None,
             });
         }
     }
@@ -1024,6 +1049,10 @@ pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
                 progress: ProgressKind::TsMuxer,
                 weight: 0.15,
                 write_files: vec![(meta_path, tsmuxer_meta(spec))],
+                startup: (!spec.audio.is_empty()).then(|| StartupFix {
+                    disc: spec.out_path.clone(),
+                    subtitles: start_subtitles(spec),
+                }),
             });
         }
         Output::Mkv => {
@@ -1056,6 +1085,7 @@ pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
                 progress: ProgressKind::Ffmpeg { duration_secs: dur },
                 weight: 0.15,
                 write_files: concat.clone(),
+                startup: None,
             });
         }
     }
@@ -1111,6 +1141,7 @@ mod tests {
                 pid: 0x1200,
                 language: Some(s("ita")),
                 text: None,
+                forced: false,
             }],
             reencode,
             output,

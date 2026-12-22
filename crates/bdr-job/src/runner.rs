@@ -339,6 +339,16 @@ fn run_all(steps: &[Step], st: &Arc<JobState>, priority: Priority) -> Outcome {
         };
         match wait_with_progress(&mut child, step, st) {
             Ok(true) => {
+                if let Some(fix) = &step.startup {
+                    // Il disco funziona anche senza: si vedrebbero solo i sottotitoli.
+                    st.log(match fix.apply() {
+                        Ok(n) if n > 0 => "Impostati audio e sottotitoli di avvio.".into(),
+                        Ok(_) => "ATTENZIONE: comando di avvio non trovato, i sottotitoli \
+                                  potrebbero accendersi da soli."
+                            .to_string(),
+                        Err(e) => format!("ATTENZIONE: avvio del disco non corretto: {e}"),
+                    });
+                }
                 st.set_fraction(1.0);
                 if let Some(msg) = check_frames(step, st.inner.lock().unwrap().frames) {
                     st.log(msg);
@@ -510,6 +520,7 @@ mod tests {
             },
             weight: 1.0,
             write_files: vec![],
+            startup: None,
         };
         assert!(check_frames(&step, Some(147_934)).unwrap().contains("ok"));
         assert!(check_frames(&step, Some(141_000))

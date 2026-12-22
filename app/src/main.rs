@@ -955,6 +955,7 @@ impl App {
                     pid: t.track.pid,
                     language: t.track.language.clone(),
                     text: None,
+                    forced: false,
                 })
                 .collect(),
             reencode,

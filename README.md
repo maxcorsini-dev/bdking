@@ -59,7 +59,8 @@ Su Linux la finestra di scelta cartella usa il portale XDG del desktop
 Nella tabella delle tracce la colonna "All'avvio" indica l'audio con cui parte il
 film. Senza una scelta, bdking usa la prima traccia nella lingua preferita delle
 impostazioni. Quella traccia diventa la prima del disco e il disco la imposta
-all'avvio, così non decide la lingua del lettore. Non vale per la copia del
+all'avvio, così non decide la lingua del lettore. I sottotitoli partono spenti,
+tranne quelli forzati nella stessa lingua dell'audio (da MKV). Non vale per la copia del
 disco completo, dove decidono i menu originali.
 
 ## Disco completo con menu

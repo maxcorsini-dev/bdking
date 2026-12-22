@@ -130,17 +130,13 @@ fn compatible_mkv_becomes_a_playable_iso() {
     let audio = &disc.titles[0].playlist.streams().unwrap().audio;
     assert_eq!(audio[0].language.as_deref(), Some("ita"));
     let objects = std::fs::read(c.out_path.join("BDMV/MovieObject.bdmv")).unwrap();
-    println!("MovieObject: {objects:02x?}");
-    // Comando SetStream con valori immediati: audio attivo, traccia 1.
-    assert!(
-        objects
-            .windows(8)
-            .any(|w| w[0] == 0x51 && w[3] == 0x01 && w[4..6] == [0x80, 0x01]),
-        "il disco non imposta la traccia audio"
-    );
+    // Comando SetStream con valori immediati: audio 1, sottotitoli spenti.
+    let command = [0x51, 0xc0, 0, 1, 0x80, 1, 0x80, 1];
+    assert!(objects.windows(8).any(|w| w == command));
 
     let c = choices(&info, &dir, Output::Iso);
-    run(&info, &c);
+    let log = run(&info, &c);
+    assert!(log.contains("Impostati audio e sottotitoli di avvio"));
     let iso = format!("bluray:{}", c.out_path.display());
     let probe = tool(
         "ffprobe",

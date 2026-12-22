@@ -940,6 +940,7 @@ impl MkvInfo {
                 Some(SubtitleTrack {
                     pid: s.number,
                     language: s.language.clone(),
+                    forced: s.forced,
                     text: match s.kind {
                         SubtitleKind::Pgs => None,
                         SubtitleKind::Text(t) => Some(t),
