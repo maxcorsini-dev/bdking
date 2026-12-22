@@ -8,7 +8,9 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+bdr-formats = { path = "../bdr-formats" }
 bdr-tools = { path = "../bdr-tools" }
+bdr-udf = { path = "../bdr-udf" }
 thiserror.workspace = true
 serde.workspace = true
 serde_json = "1"

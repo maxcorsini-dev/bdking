@@ -7,6 +7,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod full_disc;
 mod panels;
 mod settings;
 mod space_bar;
@@ -17,8 +18,10 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use bdr_formats::disc::{Disc, TitleAnalysis};
+use bdr_formats::edit::Removed;
 use bdr_formats::ts::{Progress, ScanMode};
 use bdr_formats::Codec;
+use bdr_job::full_disc::FullDiscSpec;
 use bdr_job::runner::{JobState, Outcome};
 use bdr_job::{
     AudioCodec, AudioTrack, Encoder, JobSpec, Output, Reencode, Step, SubtitleTrack, VideoCodec,
@@ -28,7 +31,8 @@ use bdr_plan::fit::{fit, keep_only_languages, FitInput, FitReport, Track, TrackK
 use bdr_plan::Target;
 use bdr_tools::{Found, Tool};
 use eframe::egui;
-use settings::{EncoderChoice, Project, Settings, TrackChoice};
+use full_disc::FullDisc;
+use settings::{EncoderChoice, Mode, Project, Settings, TrackChoice};
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -88,12 +92,19 @@ enum QueueStatus {
     Failed(String),
 }
 
+/// Cosa eseguire: programmi esterni in sequenza o la copia del disco completo.
+enum Work {
+    Steps(Vec<Step>),
+    FullDisc(Box<FullDiscSpec>),
+}
+
 /// Un lavoro pronto nella coda.
 struct QueueItem {
     name: String,
     detail: String,
-    steps: Vec<Step>,
-    work_dir: PathBuf,
+    work: Work,
+    /// Cartella temporanea, se il lavoro ne usa una.
+    work_dir: Option<PathBuf>,
     out_path: PathBuf,
     status: QueueStatus,
 }
@@ -107,6 +118,10 @@ struct App {
     tracks: Vec<UiTrack>,
     analysis: Option<Analysis>,
     measured: Option<(TitleAnalysis, ScanMode)>,
+    /// Stato della modalità "disco completo", letto quando serve.
+    full: Option<FullDisc>,
+    /// Tracce tolte dal progetto aperto, da applicare quando il disco è letto.
+    pending_removed: Option<Removed>,
     /// Scelte del progetto aperto, da applicare quando arrivano le tracce.
     pending_choices: Option<Vec<TrackChoice>>,
     settings: Settings,
@@ -139,6 +154,8 @@ impl App {
             tracks: Vec::new(),
             analysis: None,
             measured: None,
+            full: None,
+            pending_removed: None,
             pending_choices: None,
             saved_settings: settings.clone(),
             settings,
@@ -184,6 +201,7 @@ impl App {
                 self.notice = None;
                 self.tracks.clear();
                 self.tab = Tab::Disc;
+                self.full = None;
                 self.select_title(self.selected_title);
             }
             Err(e) => {
@@ -195,10 +213,45 @@ impl App {
 
     fn select_title(&mut self, i: usize) {
         self.selected_title = i;
+        if let Some(a) = self.analysis.take() {
+            a.progress.cancel.store(true, Ordering::Relaxed);
+        }
         self.measured = None;
         self.tracks.clear();
         self.build_tracks(None);
-        self.start_analysis(ScanMode::Sampled { samples: 400 });
+        self.measure_for_mode();
+    }
+
+    /// Avvia la misura che serve alla modalità scelta, se manca.
+    fn measure_for_mode(&mut self) {
+        match self.settings.mode {
+            Mode::Movie => {
+                if self.measured.is_none() && self.analysis.is_none() {
+                    self.start_analysis(ScanMode::Sampled { samples: 400 });
+                }
+            }
+            Mode::FullDisc => {
+                if let Some(a) = self.analysis.take() {
+                    a.progress.cancel.store(true, Ordering::Relaxed);
+                }
+                if self.full.is_none() {
+                    if let Some(disc) = &self.disc {
+                        let removed = self.pending_removed.take().unwrap_or_default();
+                        self.full = Some(FullDisc::load(disc, removed));
+                    }
+                }
+            }
+        }
+    }
+
+    fn set_mode(&mut self, mode: Mode) {
+        self.settings.mode = mode;
+        if mode == Mode::FullDisc && self.settings.output == Output::Mkv {
+            self.settings.output = Output::Iso;
+        }
+        if self.disc.is_some() {
+            self.measure_for_mode();
+        }
     }
 
     fn title(&self) -> Option<&bdr_formats::disc::Title> {
@@ -452,6 +505,12 @@ impl App {
                     convert_kbps: t.track.convert_kbps,
                 })
                 .collect(),
+            removed: self
+                .full
+                .as_ref()
+                .map(|f| f.removed().clone())
+                .or_else(|| self.pending_removed.clone())
+                .unwrap_or_default(),
             settings: self.settings.clone(),
         })
     }
@@ -485,6 +544,7 @@ impl App {
         };
         self.settings = p.settings;
         self.pending_choices = Some(p.tracks);
+        self.pending_removed = Some(p.removed);
         self.open(p.disc);
         if let Some(i) = self
             .disc
@@ -555,8 +615,8 @@ impl App {
                 self.queue.push(QueueItem {
                     name,
                     detail,
-                    steps,
-                    work_dir: spec.work_dir,
+                    work: Work::Steps(steps),
+                    work_dir: Some(spec.work_dir),
                     out_path: spec.out_path,
                     status: QueueStatus::Waiting,
                 });
@@ -567,6 +627,36 @@ impl App {
                 false
             }
         }
+    }
+
+    /// Mette in coda la copia del disco completo.
+    fn enqueue_full_disc(&mut self) -> bool {
+        let (Some(disc), Some(full)) = (&self.disc, &self.full) else {
+            return false;
+        };
+        let Some(out_path) = self.pick_output() else {
+            return false;
+        };
+        let name = disc_name(&disc.root);
+        self.queue.push(QueueItem {
+            name: format!("{name} (disco completo)"),
+            detail: format!(
+                "Copia con menu, {} clip alleggeriti, circa {}",
+                full.edited_clips(),
+                space_bar::gb(full.output_bytes())
+            ),
+            work: Work::FullDisc(Box::new(FullDiscSpec {
+                bdmv: disc.root.clone(),
+                removed: full.removed().clone(),
+                output: self.settings.output,
+                out_path: out_path.clone(),
+                label: name,
+            })),
+            work_dir: None,
+            out_path,
+            status: QueueStatus::Waiting,
+        });
+        true
     }
 
     fn start_queue(&mut self) {
@@ -599,7 +689,9 @@ impl App {
                 }
                 self.log.extend(lines);
                 if item.status == QueueStatus::Done && self.settings.remove_work_files {
-                    let _ = std::fs::remove_dir_all(&item.work_dir);
+                    if let Some(d) = &item.work_dir {
+                        let _ = std::fs::remove_dir_all(d);
+                    }
                 }
                 if item.status != QueueStatus::Done {
                     self.run_queue = false;
@@ -615,13 +707,17 @@ impl App {
                 .position(|q| q.status == QueueStatus::Waiting)
             {
                 let item = &mut self.queue[i];
-                let _ = std::fs::create_dir_all(&item.work_dir);
+                if let Some(d) = &item.work_dir {
+                    let _ = std::fs::create_dir_all(d);
+                }
                 item.status = QueueStatus::Running;
                 self.log.push(format!("=== {} ===", item.name));
-                self.job = Some(bdr_job::runner::spawn_with(
-                    item.steps.clone(),
-                    self.settings.priority,
-                ));
+                self.job = Some(match &item.work {
+                    Work::Steps(steps) => {
+                        bdr_job::runner::spawn_with(steps.clone(), self.settings.priority)
+                    }
+                    Work::FullDisc(spec) => bdr_job::full_disc::spawn((**spec).clone()),
+                });
                 self.running = Some(i);
             } else {
                 self.run_queue = false;
@@ -869,7 +965,8 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_analysis();
         self.poll_queue(ctx);
-        if self.analysis.is_some() || self.running.is_some() || self.run_queue {
+        let loading = self.full.as_mut().is_some_and(FullDisc::poll);
+        if loading || self.analysis.is_some() || self.running.is_some() || self.run_queue {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
         if self.settings != self.saved_settings {

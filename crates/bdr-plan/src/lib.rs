@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 /// Supporti di destinazione. Le capacità sono quelle nominali in byte.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum Target {
+    /// BD-R XL a tre strati.
+    Bd100,
     Bd50,
     Bd25,
     /// Struttura Blu-ray su DVD a doppio strato.
@@ -26,6 +28,7 @@ impl Target {
 
     pub fn capacity_bytes(self) -> u64 {
         match self {
+            Target::Bd100 => 100_103_356_416,
             Target::Bd50 => 50_050_629_632,
             Target::Bd25 => 25_025_314_816,
             Target::Bd9 => 8_543_666_176,
@@ -36,6 +39,7 @@ impl Target {
 
     pub fn label(self) -> String {
         match self {
+            Target::Bd100 => "BD-100 (XL)".into(),
             Target::Bd50 => "BD-50".into(),
             Target::Bd25 => "BD-25".into(),
             Target::Bd9 => "BD-9 (DVD DL)".into(),

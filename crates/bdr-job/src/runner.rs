@@ -125,7 +125,7 @@ impl JobState {
         i.log.iter().rev().take(n).rev().cloned().collect()
     }
 
-    fn log(&self, line: impl Into<String>) {
+    pub(crate) fn log(&self, line: impl Into<String>) {
         let mut i = self.inner.lock().unwrap();
         i.log.push(line.into());
         let len = i.log.len();
@@ -134,9 +134,34 @@ impl JobState {
         }
     }
 
-    fn set_fraction(&self, f: f64) {
+    pub(crate) fn set_fraction(&self, f: f64) {
         self.inner.lock().unwrap().step_fraction = f.clamp(0.0, 1.0);
     }
+}
+
+/// Avvia in un thread un lavoro svolto da bdking stesso, senza programmi esterni.
+pub(crate) fn spawn_native(
+    label: &str,
+    work: impl FnOnce(&JobState) -> Outcome + Send + 'static,
+) -> Arc<JobState> {
+    let state = Arc::new(JobState::new(vec![1.0]));
+    state.inner.lock().unwrap().step_label = label.to_string();
+    let st = Arc::clone(&state);
+    thread::spawn(move || {
+        let outcome = work(&st);
+        finish(&st, outcome);
+    });
+    state
+}
+
+fn finish(st: &JobState, outcome: Outcome) {
+    st.log(match &outcome {
+        Outcome::Done => "Lavoro completato.".to_string(),
+        Outcome::Cancelled => "Lavoro annullato.".to_string(),
+        Outcome::Failed(e) => format!("Errore: {e}"),
+        Outcome::Running => String::new(),
+    });
+    st.inner.lock().unwrap().outcome = outcome;
 }
 
 /// Velocità in fotogrammi al secondo da una riga di FFmpeg (`fps=23.9`) o
@@ -237,13 +262,7 @@ pub fn spawn_with(steps: Vec<Step>, priority: Priority) -> Arc<JobState> {
     let st = Arc::clone(&state);
     thread::spawn(move || {
         let outcome = run_all(&steps, &st, priority);
-        st.log(match &outcome {
-            Outcome::Done => "Lavoro completato.".to_string(),
-            Outcome::Cancelled => "Lavoro annullato.".to_string(),
-            Outcome::Failed(e) => format!("Errore: {e}"),
-            Outcome::Running => String::new(),
-        });
-        st.inner.lock().unwrap().outcome = outcome;
+        finish(&st, outcome);
     });
     state
 }

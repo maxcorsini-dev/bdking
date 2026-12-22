@@ -45,6 +45,16 @@ impl EncoderChoice {
     }
 }
 
+/// Cosa si copia del disco.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Mode {
+    /// Solo il titolo scelto, senza menu.
+    #[default]
+    Movie,
+    /// Tutto il disco con i menu, senza le tracce tolte.
+    FullDisc,
+}
+
 pub const QUALITY_LABELS: [&str; 5] = [
     "Buona (la più veloce)",
     "Molto buona (molto veloce)",
@@ -62,6 +72,8 @@ pub const PRIORITY_LABELS: [(Priority, &str); 3] = [
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub mode: Mode,
+
     // Lingue
     pub audio_langs: Vec<String>,
     /// Tiene sempre la prima traccia audio, di solito la lingua originale.
@@ -100,6 +112,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            mode: Mode::Movie,
             audio_langs: vec!["ita".into()],
             keep_original_audio: true,
             one_audio_per_lang: true,
@@ -180,6 +193,9 @@ pub struct Project {
     pub disc: PathBuf,
     pub title: String,
     pub tracks: Vec<TrackChoice>,
+    /// Tracce tolte nella copia del disco completo, per clip.
+    #[serde(default)]
+    pub removed: bdr_formats::edit::Removed,
     pub settings: Settings,
 }
 
