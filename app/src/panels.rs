@@ -12,7 +12,7 @@ use eframe::egui;
 use crate::settings::{
     self, EncoderChoice, Mode, Settings, LANGUAGES, PRIORITY_LABELS, QUALITY_LABELS,
 };
-use crate::{fmt_duration, space_bar, system, App, QueueStatus, Tab};
+use crate::{fmt_duration, mkv, space_bar, system, App, QueueStatus, Tab};
 
 const TARGETS: [Target; 5] = [
     Target::Bd100,
@@ -45,14 +45,14 @@ fn target_menu(ui: &mut egui::Ui, s: &mut Settings) {
     }
 }
 
-fn output_menu(ui: &mut egui::Ui, s: &mut Settings) {
+/// `mkv_ok`: si può salvare in MKV (non dal disco completo né da un altro MKV).
+fn output_menu(ui: &mut egui::Ui, s: &mut Settings, mkv_ok: bool) {
     for (o, l) in [
         (Output::Iso, "Immagine ISO da masterizzare"),
         (Output::BdmvFolder, "Cartella BDMV"),
         (Output::Mkv, "File MKV (solo copia diretta)"),
     ] {
-        // I menu esistono solo nella struttura di un disco.
-        let ok = o != Output::Mkv || s.mode == Mode::Movie;
+        let ok = o != Output::Mkv || mkv_ok;
         if ui
             .add_enabled(ok, egui::RadioButton::new(s.output == o, l))
             .clicked()
@@ -120,6 +120,12 @@ impl App {
                             self.open(p);
                         }
                     }
+                    if ui.button("Crea un Blu-ray da un file MKV…").clicked() {
+                        ui.close_menu();
+                        if let Some(p) = mkv::pick_file() {
+                            self.open(p);
+                        }
+                    }
                     if ui.button("Apri progetto…").clicked() {
                         ui.close_menu();
                         if let Some(p) = rfd::FileDialog::new()
@@ -130,7 +136,10 @@ impl App {
                         }
                     }
                     if ui
-                        .add_enabled(self.disc.is_some(), egui::Button::new("Salva progetto…"))
+                        .add_enabled(
+                            self.disc.is_some() || self.mkv.is_some(),
+                            egui::Button::new("Salva progetto…"),
+                        )
                         .clicked()
                     {
                         ui.close_menu();
@@ -181,19 +190,26 @@ impl App {
                 ui.menu_button("Modalità", |ui| {
                     self.mode_choice(ui);
                     ui.separator();
-                    if ui.button("Scegli un'altra playlist…").clicked() {
+                    if ui
+                        .add_enabled(
+                            self.disc.is_some(),
+                            egui::Button::new("Scegli un'altra playlist…"),
+                        )
+                        .clicked()
+                    {
                         self.show_all_titles = true;
                         self.tab = Tab::Disc;
                         ui.close_menu();
                     }
                 });
+                let mkv_ok = self.mkv.is_none() && self.mode() == Mode::Movie;
                 ui.menu_button("Impostazioni", |ui| {
                     ui.menu_button("Codificatore", |ui| {
                         encoder_menu(ui, &mut self.settings, &self.tools)
                     });
                     ui.menu_button("Destinazione", |ui| target_menu(ui, &mut self.settings));
                     ui.menu_button("Formato di uscita", |ui| {
-                        output_menu(ui, &mut self.settings)
+                        output_menu(ui, &mut self.settings, mkv_ok)
                     });
                     ui.menu_button("Ricodifica", |ui| encoding_menu(ui, &mut self.settings));
                     ui.separator();
@@ -219,21 +235,28 @@ impl App {
             ui.add_space(4.0);
             let field_w = (ui.available_width() - 260.0).max(200.0);
             egui::Grid::new("paths_grid").num_columns(3).show(ui, |ui| {
-                ui.label("Disco sorgente:");
-                let src = self
-                    .disc
-                    .as_ref()
-                    .map(|d| crate::disc_folder(&d.root).display().to_string())
-                    .unwrap_or_default();
+                ui.label("Sorgente:");
+                let src = match (&self.mkv, &self.disc) {
+                    (Some(m), _) => m.info.path.display().to_string(),
+                    (None, Some(d)) => crate::disc_folder(&d.root).display().to_string(),
+                    (None, None) => String::new(),
+                };
                 ui.add_sized(
                     [field_w, 20.0],
                     egui::TextEdit::singleline(&mut src.as_str()),
                 );
-                if ui.button("Sfoglia…").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                        self.open(p);
+                ui.horizontal(|ui| {
+                    if ui.button("Disco…").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                            self.open(p);
+                        }
                     }
-                }
+                    if ui.button("File MKV…").clicked() {
+                        if let Some(p) = mkv::pick_file() {
+                            self.open(p);
+                        }
+                    }
+                });
                 ui.end_row();
                 ui.label("Cartella di lavoro:");
                 let wd = self
@@ -284,7 +307,10 @@ impl App {
             (Mode::Movie, "Solo il film"),
             (Mode::FullDisc, "Disco completo con menu"),
         ] {
-            if ui.radio(self.settings.mode == m, label).clicked() {
+            // Un MKV non ha menu da copiare.
+            let ok = m == Mode::Movie || self.mkv.is_none();
+            let radio = egui::RadioButton::new(self.mode() == m, label);
+            if ui.add_enabled(ok, radio).clicked() && self.mkv.is_none() {
                 self.set_mode(m);
                 ui.close_menu();
             }
@@ -373,13 +399,17 @@ impl App {
             }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                let full_mode = self.settings.mode == Mode::FullDisc;
+                let full_mode = self.mode() == Mode::FullDisc;
                 let verdict = report.map(|r| &r.verdict);
-                let needs_reencode = matches!(verdict, Some(Verdict::NeedsReencode { .. }));
+                let needs_reencode = match (&self.mkv, report) {
+                    (Some(_), Some(r)) => self.mkv_reencode(r).is_some(),
+                    _ => matches!(verdict, Some(Verdict::NeedsReencode { .. })),
+                };
                 let ready = if full_mode {
                     self.full.as_ref().is_some_and(|f| f.is_ready())
                 } else {
                     verdict.is_some_and(|v| *v != Verdict::Impossible)
+                        && !self.mkv.as_ref().is_some_and(|m| m.is_blocked())
                         && bdr_tools::missing_required(&self.tools).is_empty()
                         && !(self.settings.output == Output::Mkv && needs_reencode)
                 };
@@ -439,7 +469,7 @@ impl App {
     }
 
     fn enqueue(&mut self, report: Option<&FitReport>) -> bool {
-        match (self.settings.mode, report) {
+        match (self.mode(), report) {
             (Mode::FullDisc, _) => self.enqueue_full_disc(),
             (Mode::Movie, Some(r)) => self.enqueue_current(r),
             (Mode::Movie, None) => false,
@@ -453,6 +483,8 @@ impl App {
                 ui.heading("Cosa copiare");
                 self.mode_choice(ui);
                 ui.separator();
+                let mode = self.mode();
+                let mkv_ok = self.mkv.is_none() && mode == Mode::Movie;
                 let s = &mut self.settings;
                 ui.heading("Destinazione");
                 egui::ComboBox::from_id_salt("target")
@@ -469,9 +501,9 @@ impl App {
                 ui.add(egui::Slider::new(&mut s.reserve_percent, 0.0..=8.0).text("% di margine"));
                 ui.separator();
                 ui.label("Formato di uscita");
-                output_menu(ui, s);
+                output_menu(ui, s, mkv_ok);
                 ui.separator();
-                if s.mode == Mode::Movie {
+                if mode == Mode::Movie {
                     ui.label("Se serve ricodificare");
                     egui::ComboBox::from_id_salt("encoder")
                         .selected_text(s.encoder.label())
@@ -692,6 +724,10 @@ impl App {
     }
 
     fn disc_tab(&mut self, ui: &mut egui::Ui, report: Option<&FitReport>) {
+        if self.mkv.is_some() {
+            self.mkv_tab(ui, report);
+            return;
+        }
         if self.settings.mode == Mode::FullDisc && self.disc.is_some() {
             self.full_disc_tab(ui);
             return;
@@ -700,8 +736,10 @@ impl App {
             ui.add_space(40.0);
             ui.vertical_centered(|ui| {
                 ui.label(
-                    egui::RichText::new("Apri la cartella di un Blu-ray in chiaro per iniziare.")
-                        .size(16.0),
+                    egui::RichText::new(
+                        "Apri la cartella di un Blu-ray in chiaro o un file MKV per iniziare.",
+                    )
+                    .size(16.0),
                 );
                 ui.add_space(8.0);
                 if ui
@@ -709,6 +747,15 @@ impl App {
                     .clicked()
                 {
                     if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                        self.open(p);
+                    }
+                }
+                ui.add_space(4.0);
+                if ui
+                    .button(egui::RichText::new("Crea un Blu-ray da un MKV…").size(16.0))
+                    .clicked()
+                {
+                    if let Some(p) = mkv::pick_file() {
                         self.open(p);
                     }
                 }
@@ -802,7 +849,11 @@ impl App {
             });
             self.suggestions(ui, r);
         }
+        self.track_list(ui, report);
+    }
 
+    /// Tabella delle tracce, con la scelta di cosa tenere e convertire.
+    pub(crate) fn track_list(&mut self, ui: &mut egui::Ui, report: Option<&FitReport>) {
         ui.separator();
         ui.heading("Tracce");
         let total = report.map(|r| r.original_bytes).unwrap_or(0).max(1);
@@ -850,7 +901,9 @@ impl App {
                             } else {
                                 ui.label("…");
                             }
-                            if tr.kind == TrackKind::Audio && hd {
+                            if t.ac3_kbps.is_some() {
+                                mkv::conversion_option(ui, t);
+                            } else if tr.kind == TrackKind::Audio && hd {
                                 let mut conv = tr.convert_kbps.is_some();
                                 let cb = egui::Checkbox::new(
                                     &mut conv,
@@ -869,7 +922,7 @@ impl App {
     }
 
     /// Suggerimenti per rientrare nel disco: lingue preferite e audio HD in Dolby Digital.
-    fn suggestions(&mut self, ui: &mut egui::Ui, r: &FitReport) {
+    pub(crate) fn suggestions(&mut self, ui: &mut egui::Ui, r: &FitReport) {
         let Some(input) = self.fit_input() else {
             return;
         };
@@ -961,7 +1014,10 @@ impl App {
                     || draft.one_sub_per_lang != self.settings.one_sub_per_lang
                     || draft.keep_original_audio != self.settings.keep_original_audio;
                 self.settings = draft;
-                if langs_changed && self.disc.is_some() {
+                if langs_changed && self.mkv.is_some() {
+                    self.tracks.clear();
+                    self.build_mkv_tracks();
+                } else if langs_changed && self.disc.is_some() {
                     // Riapplica le lingue alle tracce del titolo aperto.
                     let measured = self.measured.take();
                     self.tracks.clear();
@@ -979,7 +1035,7 @@ impl App {
             .resizable(false)
             .show(ctx, |ui| {
                 ui.heading(format!("bdking {}", env!("CARGO_PKG_VERSION")));
-                ui.label("Ricompressione di Blu-ray e Blu-ray UHD in chiaro verso BD-50, BD-25, BD-9, BD-5 e MKV.");
+                ui.label("Ricompressione di Blu-ray e Blu-ray UHD in chiaro verso BD-50, BD-25, BD-9, BD-5 e MKV, e creazione di Blu-ray da file MKV.");
                 ui.label("Software libero, licenza GPL-3.0 o successiva.");
                 ui.hyperlink_to("Codice sorgente", "https://github.com/maxcorsini-dev/bdking");
                 ui.add_space(6.0);
@@ -1001,7 +1057,8 @@ impl App {
                     ("4.", "Togli le tracce che non ti servono o usa i suggerimenti \"Applica\" per rientrare senza ricodifica."),
                     ("5.", "Premi Avvia, oppure Aggiungi alla coda per preparare più dischi e lanciarli tutti insieme."),
                     ("6.", "Per tenere anche i menu scegli \"Disco completo con menu\": poi, playlist per playlist, togli la spunta alle tracce che non vuoi."),
-                    ("7.", "In Impostazioni > Impostazioni… scegli una volta per tutte le lingue da tenere, il codificatore e le altre opzioni."),
+                    ("7.", "Per creare un Blu-ray da un MKV: File > Crea un Blu-ray da un file MKV. bdking converte solo quello che il disco non accetta e prepara la ISO; a lavoro finito premi Masterizza nella scheda Coda."),
+                    ("8.", "In Impostazioni > Impostazioni… scegli una volta per tutte le lingue da tenere, il codificatore e le altre opzioni."),
                 ] {
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(n);

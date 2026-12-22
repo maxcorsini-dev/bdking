@@ -187,7 +187,7 @@ pub struct TrackChoice {
     pub convert_kbps: Option<u32>,
 }
 
-/// Progetto: disco, titolo, tracce scelte e impostazioni.
+/// Progetto: disco (o file MKV), titolo, tracce scelte e impostazioni.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Project {
     pub disc: PathBuf,
@@ -196,6 +196,9 @@ pub struct Project {
     /// Tracce tolte nella copia del disco completo, per clip.
     #[serde(default)]
     pub removed: bdr_formats::edit::Removed,
+    /// Ricodifica il video di un MKV anche se si potrebbe copiare.
+    #[serde(default)]
+    pub force_reencode: bool,
     pub settings: Settings,
 }
 

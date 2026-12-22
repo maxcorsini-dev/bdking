@@ -1,6 +1,6 @@
 //! bdking: interfaccia grafica.
 //!
-//! Flusso: apri una cartella Blu-ray in chiaro, scegli il titolo, bdking misura
+//! Flusso: apri una cartella Blu-ray in chiaro o un file MKV, scegli il titolo, bdking misura
 //! quanto pesa ogni traccia e mostra con una barra se il risultato entra nel
 //! supporto scelto con una copia diretta o se serve ricodificare il video.
 //! I lavori passano da una coda, così se ne possono preparare più di uno.
@@ -8,6 +8,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod full_disc;
+mod mkv;
 mod panels;
 mod settings;
 mod space_bar;
@@ -32,6 +33,7 @@ use bdr_plan::Target;
 use bdr_tools::{Found, Tool};
 use eframe::egui;
 use full_disc::FullDisc;
+use mkv::MkvFile;
 use settings::{EncoderChoice, Mode, Project, Settings, TrackChoice};
 
 fn main() -> eframe::Result {
@@ -42,7 +44,7 @@ fn main() -> eframe::Result {
             .with_min_inner_size([860.0, 600.0]),
         ..Default::default()
     };
-    // `bdking <cartella>` apre subito un disco, `bdking <file.bdking>` un progetto.
+    // `bdking <cartella o file.mkv>` apre subito una sorgente, `bdking <file.bdking>` un progetto.
     let start = std::env::args_os().nth(1).map(PathBuf::from);
     eframe::run_native(
         "bdking",
@@ -66,6 +68,12 @@ fn main() -> eframe::Result {
 struct UiTrack {
     track: Track,
     codec: Option<Codec>,
+    /// Audio che il Blu-ray non accetta così com'è.
+    must_convert: bool,
+    /// Audio accettato, ma più sicuro se convertito.
+    better_converted: bool,
+    /// Velocità del Dolby Digital adatta a questa traccia (solo da MKV).
+    ac3_kbps: Option<u32>,
 }
 
 type AnalysisResult = Arc<Mutex<Option<Result<TitleAnalysis, String>>>>;
@@ -112,6 +120,8 @@ struct QueueItem {
 struct App {
     tools: Vec<Found>,
     disc: Option<Disc>,
+    /// File MKV aperto al posto di un disco.
+    mkv: Option<MkvFile>,
     error: Option<String>,
     notice: Option<String>,
     selected_title: usize,
@@ -148,6 +158,7 @@ impl App {
         Self {
             tools: bdr_tools::inventory(),
             disc: None,
+            mkv: None,
             error: None,
             notice: None,
             selected_title: 0,
@@ -174,7 +185,42 @@ impl App {
         }
     }
 
+    /// Chiude il disco o il file aperto.
+    fn close_source(&mut self) {
+        if let Some(a) = self.analysis.take() {
+            a.progress.cancel.store(true, Ordering::Relaxed);
+        }
+        self.disc = None;
+        self.mkv = None;
+        self.full = None;
+        self.measured = None;
+        self.tracks.clear();
+    }
+
+    /// Cosa si copia: da un MKV c'è solo il film.
+    fn mode(&self) -> Mode {
+        if self.mkv.is_some() {
+            Mode::Movie
+        } else {
+            self.settings.mode
+        }
+    }
+
+    /// Nome del disco o del file aperto.
+    fn source_name(&self) -> String {
+        match (&self.mkv, &self.disc) {
+            (Some(m), _) => m.name(),
+            (None, Some(d)) => disc_name(&d.root),
+            (None, None) => "film".into(),
+        }
+    }
+
     fn open(&mut self, path: PathBuf) {
+        if mkv::is_mkv(&path) && path.is_file() {
+            self.open_mkv(&path);
+            return;
+        }
+        self.mkv = None;
         // Accetta sia la cartella del disco sia la cartella BDMV.
         let path = if path
             .file_name()
@@ -470,12 +516,17 @@ impl App {
     }
 
     fn fit_input(&self) -> Option<FitInput> {
-        self.measured.as_ref()?;
-        let t = self.title()?;
+        let duration_secs = match &self.mkv {
+            Some(m) => m.is_measured().then_some(m.info.duration_secs)?,
+            None => {
+                self.measured.as_ref()?;
+                self.title()?.playlist.duration_secs()
+            }
+        };
         Some(FitInput {
             target: self.target(),
             reserve_fraction: self.settings.reserve_percent / 100.0,
-            duration_secs: t.playlist.duration_secs(),
+            duration_secs,
             tracks: self.tracks.iter().map(|t| t.track.clone()).collect(),
         })
     }
@@ -492,10 +543,17 @@ impl App {
     // ---- Progetti ----
 
     fn project(&self) -> Option<Project> {
-        let disc = self.disc.as_ref()?;
+        let (disc, title) = match &self.mkv {
+            Some(m) => (m.info.path.clone(), String::new()),
+            None => (
+                disc_folder(&self.disc.as_ref()?.root).to_path_buf(),
+                self.title()?.name.clone(),
+            ),
+        };
         Some(Project {
-            disc: disc_folder(&disc.root).to_path_buf(),
-            title: self.title()?.name.clone(),
+            disc,
+            title,
+            force_reencode: self.mkv.as_ref().is_some_and(|m| m.force_reencode),
             tracks: self
                 .tracks
                 .iter()
@@ -517,7 +575,7 @@ impl App {
 
     fn save_project(&mut self) {
         let Some(p) = self.project() else { return };
-        let name = format!("{}.bdking", disc_name(&p.disc));
+        let name = format!("{}.bdking", self.source_name());
         if let Some(path) = rfd::FileDialog::new()
             .add_filter("Progetto bdking", &["bdking"])
             .set_file_name(name)
@@ -546,6 +604,9 @@ impl App {
         self.pending_choices = Some(p.tracks);
         self.pending_removed = Some(p.removed);
         self.open(p.disc);
+        if let Some(m) = &mut self.mkv {
+            m.force_reencode = p.force_reencode;
+        }
         if let Some(i) = self
             .disc
             .as_ref()
@@ -560,11 +621,7 @@ impl App {
     // ---- Lavori e coda ----
 
     fn pick_output(&self) -> Option<PathBuf> {
-        let name = self
-            .disc
-            .as_ref()
-            .map(|d| disc_name(&d.root))
-            .unwrap_or_else(|| "film".into());
+        let name = self.source_name();
         match self.settings.output {
             Output::BdmvFolder => rfd::FileDialog::new()
                 .set_title("Cartella di destinazione")
@@ -583,6 +640,9 @@ impl App {
 
     /// Prepara il lavoro del disco aperto e lo mette in coda.
     fn enqueue_current(&mut self, report: &FitReport) -> bool {
+        if self.mkv.is_some() {
+            return self.enqueue_mkv(report);
+        }
         let Some(out_path) = self.pick_output() else {
             return false;
         };
@@ -795,12 +855,7 @@ impl App {
                     EncoderChoice::QsvEnc => Encoder::QsvEnc,
                     EncoderChoice::VceEnc => Encoder::VceEnc,
                 };
-                if encoder.is_gpu() && bdr_tools::find(encoder.tool()).is_none() {
-                    return Err(format!(
-                        "{} non è installato su questo computer: scegli un altro codificatore in Impostazioni.",
-                        encoder.tool().binary()
-                    ));
-                }
+                check_encoder(encoder)?;
                 let hevc_out = matches!(encoder, Encoder::X265)
                     || (encoder.is_gpu() && (uhd || vcodec == VideoCodec::Hevc));
                 let hdr = if hevc_out {
@@ -818,6 +873,7 @@ impl App {
                     // Solo per le sorgenti interlacciate (480i, 576i, 1080i).
                     deinterlace: s.deinterlace && interlaced,
                     quality: s.quality,
+                    frame: None,
                 })
             }
             Verdict::Impossible => return Err(
@@ -837,6 +893,7 @@ impl App {
         let work_dir = base.join(format!("bdking-temp-{}", disc_name(&disc.root)));
 
         Ok(JobSpec {
+            mkv: None,
             playlist: Some(disc.playlist_path(title)),
             segments,
             duration_secs: title.playlist.duration_secs(),
@@ -854,12 +911,14 @@ impl App {
                     codec: audio_codec(t.codec),
                     language: t.track.language.clone(),
                     convert_to_ac3_kbps: t.track.convert_kbps,
+                    channels: None,
                 })
                 .collect(),
             subtitles: kept(TrackKind::Subtitle)
                 .map(|t| SubtitleTrack {
                     pid: t.track.pid,
                     language: t.track.language.clone(),
+                    text: None,
                 })
                 .collect(),
             reencode,
@@ -877,6 +936,11 @@ fn disc_name(root: &Path) -> String {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "film".into());
+    safe_name(&n)
+}
+
+/// Toglie i caratteri vietati nei nomi di file.
+fn safe_name(n: &str) -> String {
     n.chars()
         .map(|c| if "<>:\"/\\|?*".contains(c) { '_' } else { c })
         .collect()
@@ -892,6 +956,17 @@ fn disc_folder(root: &Path) -> &Path {
     } else {
         root
     }
+}
+
+/// Errore se il codificatore scelto usa una scheda video ma non è installato.
+fn check_encoder(encoder: Encoder) -> Result<(), String> {
+    if encoder.is_gpu() && bdr_tools::find(encoder.tool()).is_none() {
+        return Err(format!(
+            "{} non è installato su questo computer: scegli un altro codificatore in Impostazioni.",
+            encoder.tool().binary()
+        ));
+    }
+    Ok(())
 }
 
 /// Il registro si salva accanto al risultato.
@@ -924,6 +999,9 @@ fn mk(
             convert_kbps: None,
         },
         codec,
+        must_convert: false,
+        better_converted: false,
+        ac3_kbps: None,
     }
 }
 
@@ -964,8 +1042,10 @@ fn fmt_duration(secs: f64) -> String {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_analysis();
+        self.poll_mkv();
         self.poll_queue(ctx);
         let loading = self.full.as_mut().is_some_and(FullDisc::poll);
+        let loading = loading || self.mkv.as_ref().is_some_and(MkvFile::is_scanning);
         if loading || self.analysis.is_some() || self.running.is_some() || self.run_queue {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }

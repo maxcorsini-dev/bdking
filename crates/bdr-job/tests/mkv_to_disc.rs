@@ -103,7 +103,7 @@ fn read_disc(root: &Path) -> (Disc, Vec<Codec>, PathBuf) {
 #[ignore]
 fn compatible_mkv_becomes_a_playable_iso() {
     let dir = temp("iso");
-    // FFmpeg ignora le playlist sotto i 3 minuti. Il DTS parte in ritardo.
+    // FFmpeg ignora le playlist sotto i 3 minuti.
     ffmpeg(
         &dir,
         "-f lavfi -i testsrc2=size=1920x1080:rate=24000/1001:duration=185 \
@@ -203,6 +203,17 @@ fn incompatible_mkv_is_converted() {
         &dir,
         &format!("-i {} -map 0 -c copy giro.mkv", clip.display()),
     );
+    // Come i file di MakeMKV: mkvmerge comprime i sottotitoli PGS.
+    if let Some(mkvmerge) = bdr_tools::find(bdr_tools::Tool::Mkvmerge) {
+        let ok = Command::new(mkvmerge)
+            .current_dir(&dir)
+            .args(["-q", "-o", "compresso.mkv", "giro.mkv"])
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        std::fs::rename(dir.join("compresso.mkv"), dir.join("giro.mkv")).unwrap();
+        println!("PGS compressi da mkvmerge");
+    }
     let info = MkvInfo::open(&dir.join("giro.mkv")).unwrap();
     println!("{:?}", info.video.issues());
     assert!(!info.video.must_reencode());
@@ -215,6 +226,55 @@ fn incompatible_mkv_is_converted() {
         read_disc(&c.out_path).1,
         [Codec::Avc, Codec::Ac3, Codec::PresentationGraphics]
     );
+    // I sottotitoli arrivano interi: ogni riga è un'immagine e una cancellazione.
+    let packets = |f: &Path| {
+        let args = "-v error -select_streams s:0 -count_packets -show_entries stream=nb_read_packets -of csv=p=0";
+        let n = tool("ffprobe", &dir, &format!("{args} {}", f.display()));
+        n.lines().next().unwrap().trim_matches(',').to_string()
+    };
+    assert_eq!(packets(&clip), packets(&read_disc(&c.out_path).2));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Audio che nel file comincia un secondo e mezzo dopo il video, copiato e convertito.
+#[test]
+#[ignore]
+fn late_audio_stays_in_sync() {
+    let dir = temp("ritardo");
+    ffmpeg(
+        &dir,
+        "-f lavfi -i testsrc2=size=1280x720:rate=24000/1001:duration=8 \
+         -itsoffset 1.5 -f lavfi -i sine=frequency=440:sample_rate=48000:duration=6 \
+         -map 0:v -map 1:a -map 1:a -c:v libx264 -preset ultrafast -pix_fmt yuv420p -g 24 \
+         -c:a:0 ac3 -b:a:0 192k -c:a:1 aac film.mkv",
+    );
+    let info = MkvInfo::open(&dir.join("film.mkv")).unwrap();
+    let c = choices(&info, &dir, Output::BdmvFolder);
+    run(&info, &c);
+    let (_, codecs, clip) = read_disc(&c.out_path);
+    assert_eq!(codecs, [Codec::Avc, Codec::Ac3, Codec::Ac3]);
+    for track in 0..2 {
+        // Unisce video e audio sullo stesso orologio e cerca dove finisce il silenzio.
+        let out = Command::new("ffmpeg")
+            .args(["-hide_banner", "-i"])
+            .arg(&clip)
+            .args(["-map", "0:v", "-map", &format!("0:a:{track}")])
+            .args([
+                "-af",
+                "aresample=async=1:first_pts=0,silencedetect=n=-40dB:d=0.3",
+            ])
+            .args(["-f", "null", "-"])
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&out.stderr);
+        let end: f64 = log
+            .split("silence_end: ")
+            .nth(1)
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| panic!("nessun silenzio iniziale\n{log}"));
+        assert!((end - 1.5).abs() < 0.06, "traccia {track}: {end}");
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 

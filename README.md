@@ -1,7 +1,7 @@
 # bdking
 
 Ricomprime e ricostruisce Blu-ray e DVD **già in chiaro** verso BD-25, BD-9,
-BD-5, MKV e MP4. Scritto in Rust, con interfaccia grafica (egui), per Windows,
+BD-5, MKV e MP4, e crea Blu-ray da masterizzare a partire da file MKV. Scritto in Rust, con interfaccia grafica (egui), per Windows,
 Linux e macOS. L'installer include già tutti gli strumenti necessari
 (FFmpeg, mkvmerge, tsMuxeR e, su Windows, gli encoder GPU NVEncC, QSVEncC,
 VCEEncC).
@@ -30,6 +30,7 @@ in questo senso verranno chiuse.
 - [ ] Encoder GPU (NVEncC, QSVEncC, VCEEncC), coda di lavori (fase 2)
 - [x] Copia del disco completo con i menu, togliendo audio e sottotitoli playlist per playlist
 - [ ] Ricodifica del video dentro il disco completo
+- [x] Da un file MKV a una ISO Blu-ray, con conversione di ciò che il disco non accetta
 
 ## Struttura
 
@@ -62,6 +63,25 @@ sottotitoli per numero, quindi la numerazione non cambia mai: una traccia audio
 tolta punta a una tenuta, una di sottotitoli resta ma è vuota.
 
 I dischi 3D si possono copiare solo interi e come cartella BDMV.
+
+## Da MKV a Blu-ray
+
+Si apre un file MKV e si ottiene un disco che parte subito con il film, senza
+menu, con i capitoli del file (o uno ogni 10 minuti). bdking converte solo
+quello che serve:
+
+- **Video:** copiato com'è se codec, misura, cadenza e livello sono da Blu-ray.
+  Altrimenti diventa H.264 a 1080p (o 720p), oppure H.265 per 4K e HDR, con le bande nere al
+  posto dei bordi tagliati.
+- **Audio:** Dolby Digital e DTS restano com'erano. AAC, FLAC, Opus e simili
+  diventano Dolby Digital. Dolby Digital Plus e TrueHD si convertono di norma,
+  perché negli MKV manca quasi sempre la parte Dolby Digital che i lettori
+  richiedono; si può togliere la spunta.
+- **Sottotitoli:** i PGS si copiano. SRT, ASS e WebVTT vengono disegnati come
+  immagini, senza gli stili dell'ASS. I VobSub dei DVD non sono supportati.
+
+I video in Dolby Vision profilo 5 vengono rifiutati: non hanno una base HDR10 e
+su disco avrebbero i colori sbagliati.
 
 ## Creare gli installer
 
