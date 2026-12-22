@@ -36,6 +36,8 @@ struct Inner {
     /// Ultima soglia del 5% scritta nel registro.
     logged_step: u32,
     fps: Option<f64>,
+    /// Ultimo numero di fotogrammi fatti indicato dall'encoder.
+    frames: Option<u64>,
     step_started: Instant,
     job_started: Instant,
     log: Vec<String>,
@@ -74,6 +76,7 @@ impl JobState {
                 detail: String::new(),
                 logged_step: 0,
                 fps: None,
+                frames: None,
                 step_started: Instant::now(),
                 job_started: Instant::now(),
                 log: Vec::new(),
@@ -152,9 +155,43 @@ pub fn parse_fps(line: &str) -> Option<f64> {
         .filter(|f: &f64| *f > 0.0)
 }
 
+/// Fotogrammi fatti da una riga degli encoder di rigaya:
+/// `[42.1%] 1234 frames: ...`, `1234 frames: ...` o `encoded 1234 frames, ...`.
+pub fn parse_frames(line: &str) -> Option<u64> {
+    let mut line = line.trim_start();
+    if let Some(rest) = line.strip_prefix('[') {
+        line = rest.split_once(']')?.1;
+    }
+    let line = line.trim_start();
+    let line = line.strip_prefix("encoded ").unwrap_or(line);
+    let (count, _) = line.split_once(" frames")?;
+    count.trim().parse().ok()
+}
+
 /// Tempo che manca, stimato da quanto è passato e da quanto è fatto.
 pub fn remaining_secs(fraction: f64, elapsed_secs: f64) -> Option<f64> {
     (fraction > 0.001 && fraction < 1.0).then(|| elapsed_secs * (1.0 - fraction) / fraction)
+}
+
+/// Confronta i fotogrammi codificati con quelli attesi dalla playlist.
+/// Uno scarto oltre l'1% vuol dire che il film potrebbe essere incompleto.
+pub fn check_frames(step: &Step, done: Option<u64>) -> Option<String> {
+    let ProgressKind::Frames { total_frames } = step.progress else {
+        return None;
+    };
+    let done = done?;
+    let diff = done.abs_diff(total_frames) as f64 / total_frames.max(1) as f64;
+    Some(if diff > 0.01 {
+        format!(
+            "ATTENZIONE: codificati {done} fotogrammi, la playlist ne prevede {total_frames} \
+             ({:+.1}%). Controlla che il film sia completo.",
+            (done as f64 - total_frames as f64) * 100.0 / total_frames.max(1) as f64
+        )
+    } else {
+        format!(
+            "Controllo durata: {done} fotogrammi su {total_frames} previsti dalla playlist, ok."
+        )
+    })
 }
 
 /// Interpreta una riga di uscita e restituisce l'avanzamento del passo, se presente.
@@ -165,14 +202,11 @@ pub fn parse_progress(kind: &ProgressKind, line: &str) -> Option<f64> {
             Some(us / 1e6 / duration_secs)
         }
         ProgressKind::Frames { total_frames } => {
-            let line = line.trim_start();
-            if let Some(rest) = line.strip_prefix('[') {
-                let pct = rest.split_once("%]")?.0;
-                return Some(pct.trim().parse::<f64>().ok()? / 100.0);
-            }
-            let (count, _) = line.split_once(" frames")?;
-            let frames: f64 = count.trim().parse().ok()?;
-            Some(frames / (*total_frames).max(1) as f64)
+            // La percentuale stampata dall'encoder si basa sulla sua stima della
+            // durata, che con l'elenco ffconcat può essere sbagliata: conta i
+            // fotogrammi rispetto a quelli della playlist.
+            let frames = parse_frames(line)? as f64;
+            Some((frames / (*total_frames).max(1) as f64).min(1.0))
         }
         ProgressKind::TsMuxer => {
             let pct = line.trim().strip_suffix("% complete")?;
@@ -227,6 +261,7 @@ fn run_all(steps: &[Step], st: &Arc<JobState>, priority: Priority) -> Outcome {
             i.detail.clear();
             i.logged_step = 0;
             i.fps = None;
+            i.frames = None;
             i.step_started = Instant::now();
         }
         for (path, content) in &step.write_files {
@@ -284,7 +319,12 @@ fn run_all(steps: &[Step], st: &Arc<JobState>, priority: Priority) -> Outcome {
             }
         };
         match wait_with_progress(&mut child, step, st) {
-            Ok(true) => st.set_fraction(1.0),
+            Ok(true) => {
+                st.set_fraction(1.0);
+                if let Some(msg) = check_frames(step, st.inner.lock().unwrap().frames) {
+                    st.log(msg);
+                }
+            }
             Ok(false) => return Outcome::Cancelled,
             Err(e) => return Outcome::Failed(e),
         }
@@ -368,6 +408,11 @@ fn handle_line(st: &JobState, kind: &ProgressKind, line: &[u8]) {
     if let Some(fps) = parse_fps(&text) {
         st.inner.lock().unwrap().fps = Some(fps);
     }
+    if matches!(kind, ProgressKind::Frames { .. }) {
+        if let Some(n) = parse_frames(&text) {
+            st.inner.lock().unwrap().frames = Some(n);
+        }
+    }
     if let Some(f) = parse_progress(kind, &text) {
         st.set_fraction(f);
         if matches!(kind, ProgressKind::Frames { .. }) {
@@ -415,15 +460,42 @@ mod tests {
     fn parses_rigaya_progress() {
         let k = ProgressKind::Frames { total_frames: 2000 };
         let line = "[25.0%] 3000 frames: 95.2 fps, 41000 kb/s, remain 0:10:00";
-        assert_eq!(parse_progress(&k, line), Some(0.25));
+        // La percentuale dell'encoder si ignora: contano i fotogrammi.
+        assert_eq!(parse_progress(&k, line), Some(1.0));
+        assert_eq!(
+            parse_progress(&k, "[90.0%] 500 frames: 95.2 fps, 41000 kb/s"),
+            Some(0.25)
+        );
         assert_eq!(
             parse_progress(&k, "500 frames: 95.2 fps, 41000 kb/s"),
             Some(0.25)
+        );
+        assert_eq!(
+            parse_frames("encoded 147934 frames, 38.12 fps, 58926.19 kbps"),
+            Some(147934)
         );
         assert_eq!(parse_progress(&k, "NVEncC (x64) 8.0"), None);
         assert_eq!(parse_fps(line), Some(95.2));
         assert_eq!(parse_fps("fps=23.98"), Some(23.98));
         assert_eq!(parse_fps("frame=100"), None);
+    }
+
+    #[test]
+    fn warns_when_frames_do_not_match_playlist() {
+        let step = Step {
+            label: String::new(),
+            tool: bdr_tools::Tool::NvEncC,
+            args: vec![],
+            progress: ProgressKind::Frames {
+                total_frames: 147_950,
+            },
+            weight: 1.0,
+            write_files: vec![],
+        };
+        assert!(check_frames(&step, Some(147_934)).unwrap().contains("ok"));
+        assert!(check_frames(&step, Some(141_000))
+            .unwrap()
+            .starts_with("ATTENZIONE"));
     }
 
     #[test]
