@@ -462,7 +462,7 @@ impl App {
                     for f in &self.tools {
                         let state = match &f.path {
                             Some(p) => p.display().to_string(),
-                            None if f.tool.is_gpu_encoder() => "non presente (facoltativo)".into(),
+                            None if !f.tool.required() => "non presente (facoltativo)".into(),
                             None => "MANCANTE".into(),
                         };
                         ui.label(

@@ -26,7 +26,8 @@ required = true
 version = "93.0"
 windows = { urls = ["https://mkvtoolnix.download/windows/releases/{version}/mkvtoolnix-64-bit-{version}.7z"] }
 linux = { urls = ["https://mkvtoolnix.download/appimage/MKVToolNix_GUI-{version}-x86_64.AppImage"] }
-macos = { urls = ["https://mkvtoolnix.download/macos/MKVToolNix-{version}.dmg"] }
+# macOS: il .dmg di MKVToolNix non si apre con hdiutil sui runner di GitHub;
+# bdking non ne ha bisogno, quindi su macOS non viene incluso.
 
 [tsmuxer]
 license = "Apache-2.0"

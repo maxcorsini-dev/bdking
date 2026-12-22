@@ -44,12 +44,10 @@ impl Tool {
         }
     }
 
-    /// Senza questi strumenti bdking non può funzionare.
+    /// Senza questi strumenti bdking non può funzionare. MKVToolNix per ora non
+    /// serve a nessun passo (i file MKV li scrive FFmpeg) ed è facoltativo.
     pub fn required(self) -> bool {
-        matches!(
-            self,
-            Tool::Ffmpeg | Tool::Ffprobe | Tool::Mkvmerge | Tool::TsMuxer
-        )
+        matches!(self, Tool::Ffmpeg | Tool::Ffprobe | Tool::TsMuxer)
     }
 
     /// Encoder GPU: disponibili solo su alcuni sistemi.
@@ -168,7 +166,8 @@ mod tests {
             .collect();
         let missing = missing_required(&inv);
         assert!(!missing.contains(&Tool::Ffmpeg));
-        assert!(missing.contains(&Tool::Mkvmerge));
+        assert!(missing.contains(&Tool::TsMuxer));
+        assert!(!missing.contains(&Tool::Mkvmerge));
         assert!(
             !missing.contains(&Tool::NvEncC),
             "gli encoder GPU sono facoltativi"
