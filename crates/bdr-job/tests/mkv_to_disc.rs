@@ -233,6 +233,25 @@ fn incompatible_mkv_is_converted() {
         n.lines().next().unwrap().trim_matches(',').to_string()
     };
     assert_eq!(packets(&clip), packets(&read_disc(&c.out_path).2));
+    // La prima riga compare dopo un secondo, sia disegnata sia ricopiata.
+    let start = |f: &Path, stream: &str| -> f64 {
+        let args = format!(
+            "-v error -select_streams {stream} -show_entries packet=pts_time -of csv=p=0 {}",
+            f.display()
+        );
+        tool("ffprobe", &dir, &args)
+            .lines()
+            .filter_map(|l| l.trim_matches(',').parse().ok())
+            .fold(f64::MAX, f64::min)
+    };
+    for f in [&clip, &read_disc(&c.out_path).2] {
+        let t = start(f, "s:0") - start(f, "v:0");
+        assert!(
+            (0.5..1.1).contains(&t),
+            "sottotitoli a {t} in {}",
+            f.display()
+        );
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -240,13 +259,27 @@ fn incompatible_mkv_is_converted() {
 #[test]
 #[ignore]
 fn late_audio_stays_in_sync() {
-    let dir = temp("ritardo");
+    check_sync("ritardo", "0", "1.5", "anull", 1.5);
+}
+
+/// Video che comincia un secondo dopo l'audio, che ha due secondi di silenzio.
+#[test]
+#[ignore]
+fn late_video_stays_in_sync() {
+    check_sync("video", "1", "0", "adelay=2000:all=1", 1.0);
+}
+
+/// `expected`: secondi tra il primo fotogramma e l'inizio del suono.
+fn check_sync(name: &str, video_at: &str, audio_at: &str, filter: &str, expected: f64) {
+    let dir = temp(name);
     ffmpeg(
         &dir,
-        "-f lavfi -i testsrc2=size=1280x720:rate=24000/1001:duration=8 \
-         -itsoffset 1.5 -f lavfi -i sine=frequency=440:sample_rate=48000:duration=6 \
+        &format!(
+            "-itsoffset {video_at} -f lavfi -i testsrc2=size=1280x720:rate=24000/1001:duration=8 \
+         -itsoffset {audio_at} -f lavfi -i sine=frequency=440:sample_rate=48000:duration=6 \
          -map 0:v -map 1:a -map 1:a -c:v libx264 -preset ultrafast -pix_fmt yuv420p -g 24 \
-         -c:a:0 ac3 -b:a:0 192k -c:a:1 aac film.mkv",
+         -af {filter} -c:a:0 ac3 -b:a:0 192k -c:a:1 aac film.mkv"
+        ),
     );
     let info = MkvInfo::open(&dir.join("film.mkv")).unwrap();
     let c = choices(&info, &dir, Output::BdmvFolder);
@@ -273,7 +306,7 @@ fn late_audio_stays_in_sync() {
             .and_then(|s| s.split_whitespace().next())
             .and_then(|s| s.parse().ok())
             .unwrap_or_else(|| panic!("nessun silenzio iniziale\n{log}"));
-        assert!((end - 1.5).abs() < 0.06, "traccia {track}: {end}");
+        assert!((end - expected).abs() < 0.06, "traccia {track}: {end}");
     }
     std::fs::remove_dir_all(dir).unwrap();
 }

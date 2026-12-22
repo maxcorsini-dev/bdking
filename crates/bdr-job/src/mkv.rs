@@ -98,6 +98,9 @@ pub struct MkvInfo {
     pub subtitles: Vec<MkvSubtitle>,
     /// Numero MKV e indice FFmpeg di ogni traccia.
     pub indexes: Vec<(u16, usize)>,
+    /// Inizio del file e di ogni traccia, in secondi.
+    pub start_secs: f64,
+    pub track_starts: Vec<(u16, f64)>,
     /// Byte per numero di traccia dalle statistiche del file, se sono credibili.
     pub sizes: Option<BTreeMap<u64, u64>>,
 }
@@ -132,6 +135,7 @@ struct Probe {
 
 #[derive(Deserialize, Default)]
 struct ProbeFormat {
+    start_time: Option<String>,
     duration: Option<String>,
 }
 
@@ -154,6 +158,7 @@ struct ProbeStream {
     level: i64,
     field_order: String,
     color_transfer: String,
+    start_time: Option<String>,
     r_frame_rate: String,
     avg_frame_rate: String,
     sample_rate: String,
@@ -189,6 +194,10 @@ fn ratio(s: &str, sep: char) -> Option<f64> {
     let (n, d) = s.split_once(sep)?;
     let (n, d): (f64, f64) = (n.parse().ok()?, d.parse().ok()?);
     (n > 0.0 && d > 0.0).then(|| n / d)
+}
+
+fn parse_secs(s: &Option<String>) -> Option<f64> {
+    s.as_ref()?.parse().ok()
 }
 
 fn probe_args(path: &Path) -> Vec<String> {
@@ -290,6 +299,7 @@ fn parse_probe(
     tracks: &[MkvTrack],
 ) -> Result<MkvInfo, String> {
     let p: Probe = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let start_secs = parse_secs(&p.format.start_time).unwrap_or(0.0);
     let duration_secs = p
         .format
         .duration
@@ -325,10 +335,14 @@ fn parse_probe(
     let mut video = None;
     let (mut audio, mut subtitles) = (Vec::new(), Vec::new());
     let mut indexes = Vec::new();
+    let mut track_starts = Vec::new();
     let mut sizes = BTreeMap::new();
     for (s, t) in streams.iter().zip(&tracks) {
         let number = u16::try_from(t.number).map_err(|_| "numero di traccia troppo grande")?;
         indexes.push((number, s.index));
+        if let Some(t) = parse_secs(&s.start_time) {
+            track_starts.push((number, t));
+        }
         if let Some(b) = s.stat_bytes() {
             sizes.insert(t.number, b);
         }
@@ -382,6 +396,8 @@ fn parse_probe(
         audio,
         subtitles,
         indexes,
+        start_secs,
+        track_starts,
         sizes: credible.then_some(sizes),
     })
 }
@@ -774,6 +790,20 @@ pub fn rendered_subtitle_bytes(duration_secs: f64) -> u64 {
     (duration_secs * 40_000.0 / 8.0) as u64
 }
 
+/// Da dove partono i tempi di una traccia quando la legge tsMuxeR.
+enum Timing {
+    /// File scritto da FFmpeg.
+    Extracted,
+    /// Audio letto dall'MKV: tsMuxeR ignora il ritardo iniziale.
+    Copied,
+    Absolute,
+}
+
+struct ShiftTrack {
+    number: u16,
+    timing: Timing,
+}
+
 impl MkvInfo {
     pub fn open(path: &Path) -> Result<Self, String> {
         let tracks = bdr_formats::mkv::read_tracks(path).map_err(|e| e.to_string())?;
@@ -798,6 +828,39 @@ impl MkvInfo {
             .iter()
             .find(|(n, _)| *n == number)
             .map_or(0, |(_, i)| *i)
+    }
+
+    fn start_of(&self, number: u16) -> Option<f64> {
+        self.track_starts
+            .iter()
+            .find(|(n, _)| *n == number)
+            .map(|(_, t)| *t)
+    }
+
+    /// Spostamenti da indicare a tsMuxeR per tenere le tracce in sincrono.
+    fn shifts_ms(
+        &self,
+        video: &VideoTrack,
+        reencoded: bool,
+        spec: &[ShiftTrack],
+    ) -> Vec<(u16, i64)> {
+        // FFmpeg fa partire tutto dall'inizio del file, tsMuxeR dal primo fotogramma.
+        let zero = if reencoded {
+            self.start_secs
+        } else {
+            self.start_of(video.pid).unwrap_or(self.start_secs)
+        };
+        spec.iter()
+            .map(|t| {
+                let from = match t.timing {
+                    Timing::Extracted => self.start_secs,
+                    Timing::Copied => self.start_of(t.number).unwrap_or(zero),
+                    // I sottotitoli PGS conservano i tempi del file.
+                    Timing::Absolute => 0.0,
+                };
+                (t.number, ((from - zero) * 1000.0).round() as i64)
+            })
+            .collect()
     }
 
     /// Bitrate della ricodifica: riempire il disco non serve se il video di
@@ -885,7 +948,7 @@ impl MkvInfo {
         };
         // Anche sui dischi 4K i sottotitoli sono immagini a 1080p.
         let graphics = if h >= 1080 { (1920, 1080) } else { (w, h) };
-        let audio = self
+        let audio: Vec<AudioTrack> = self
             .audio
             .iter()
             .filter_map(|a| {
@@ -906,7 +969,7 @@ impl MkvInfo {
                 })
             })
             .collect();
-        let subtitles = self
+        let subtitles: Vec<SubtitleTrack> = self
             .subtitles
             .iter()
             .filter(|s| c.subtitles.contains(&s.number))
@@ -922,12 +985,31 @@ impl MkvInfo {
                 })
             })
             .collect();
+        let timed: Vec<ShiftTrack> = audio
+            .iter()
+            .map(|a| ShiftTrack {
+                number: a.pid,
+                timing: match a.convert_to_ac3_kbps {
+                    Some(_) => Timing::Extracted,
+                    None => Timing::Copied,
+                },
+            })
+            .chain(subtitles.iter().map(|t| ShiftTrack {
+                number: t.pid,
+                timing: match t.text {
+                    Some(_) => Timing::Extracted,
+                    None => Timing::Absolute,
+                },
+            }))
+            .collect();
+        let shifts_ms = self.shifts_ms(&video, reencode.is_some(), &timed);
         Ok(JobSpec {
             segments: Vec::new(),
             playlist: None,
             mkv: Some(MkvSource {
                 path: self.path.clone(),
                 indexes: self.indexes.clone(),
+                shifts_ms,
                 graphics,
                 hw_decode: self.video.disc_codec().is_some()
                     && (self.video.pix_fmt == "yuv420p"
@@ -1075,7 +1157,7 @@ mod tests {
         {"index":1,"codec_name":"aac","codec_type":"audio","sample_rate":"44100","channels":2,
          "tags":{"language":"ita","NUMBER_OF_BYTES-eng":"900"}},
         {"index":2,"codec_name":"dts","profile":"DTS-HD MA","codec_type":"audio","sample_rate":"48000",
-         "channels":6,"tags":{"language":"eng","NUMBER_OF_BYTES-eng":"100"}},
+         "start_time":"1.500000","channels":6,"tags":{"language":"eng","NUMBER_OF_BYTES-eng":"100"}},
         {"index":3,"codec_name":"ass","codec_type":"subtitle","disposition":{"forced":1},
          "tags":{"language":"und","NUMBER_OF_BYTES-eng":"0"}},
         {"index":4,"codec_name":"mjpeg","codec_type":"video","width":1,"height":1,
@@ -1129,7 +1211,7 @@ mod tests {
             "{meta}"
         );
         assert!(
-            meta.contains("A_DTS, \"/v/film.mkv\", track=9, lang=eng"),
+            meta.contains("A_DTS, \"/v/film.mkv\", track=9, lang=eng, timeshift=1500ms"),
             "{meta}"
         );
         assert!(meta.contains("S_TEXT/UTF8, "), "{meta}");

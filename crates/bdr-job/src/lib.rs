@@ -227,6 +227,9 @@ pub struct MkvSource {
     pub path: PathBuf,
     /// Numero di traccia (usato da tsMuxeR) e indice del flusso (usato da FFmpeg).
     pub indexes: Vec<(u16, usize)>,
+    /// Spostamento in millisecondi delle tracce, che tsMuxeR fa partire tutte
+    /// insieme al video ignorando i tempi del file.
+    pub shifts_ms: Vec<(u16, i64)>,
     /// Misura delle immagini in cui disegnare i sottotitoli di testo.
     pub graphics: (u32, u32),
     /// Il formato è tra quelli che le schede video sanno decodificare.
@@ -636,6 +639,15 @@ fn tsmuxer_codec_audio(c: AudioCodec) -> &'static str {
     }
 }
 
+/// Opzione di tsMuxeR che rimette una traccia di un MKV in sincrono col video.
+fn timeshift(spec: &JobSpec, pid: u16) -> String {
+    spec.mkv
+        .iter()
+        .flat_map(|m| &m.shifts_ms)
+        .find(|(n, ms)| *n == pid && *ms != 0)
+        .map_or(String::new(), |(_, ms)| format!(", timeshift={ms}ms"))
+}
+
 fn fmt_time(secs: f64) -> String {
     let ms = (secs * 1000.0).round() as u64;
     format!(
@@ -713,6 +725,7 @@ pub fn tsmuxer_meta(spec: &JobSpec) -> String {
             .as_deref()
             .map(|l| format!(", lang={l}"))
             .unwrap_or_default();
+        let lang = lang + &timeshift(spec, a.pid);
         if a.convert_to_ac3_kbps.is_some() {
             lines.push(format!(
                 "A_AC3, \"{}\"{lang}",
@@ -732,6 +745,7 @@ pub fn tsmuxer_meta(spec: &JobSpec) -> String {
             .as_deref()
             .map(|l| format!(", lang={l}"))
             .unwrap_or_default();
+        let lang = lang + &timeshift(spec, sub.pid);
         if sub.text.is_some() {
             let (w, h) = spec.mkv.as_ref().map_or((1920, 1080), |m| m.graphics);
             lines.push(format!(
