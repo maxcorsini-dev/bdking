@@ -13,11 +13,16 @@ pub struct HdrMeta {
 
 /// Argomenti di ffprobe che leggono i metadati dal primo fotogramma del video.
 pub fn ffprobe_args(input: &str, video_pid: u16) -> Vec<String> {
+    ffprobe_stream_args(input, &format!("i:{video_pid:#x}"))
+}
+
+/// Come `ffprobe_args`, con il flusso indicato nel modo di FFmpeg.
+pub fn ffprobe_stream_args(input: &str, stream: &str) -> Vec<String> {
     [
         "-v",
         "error",
         "-select_streams",
-        &format!("i:{video_pid:#x}"),
+        stream,
         "-print_format",
         "json",
         "-show_frames",

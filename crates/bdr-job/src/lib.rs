@@ -12,6 +12,7 @@
 
 pub mod full_disc;
 pub mod hdr;
+pub mod mkv;
 pub mod runner;
 
 use std::path::{Path, PathBuf};
@@ -56,12 +57,39 @@ pub struct AudioTrack {
     pub language: Option<String>,
     /// Se impostato, converte in Dolby Digital a questo bitrate (kbit/s).
     pub convert_to_ac3_kbps: Option<u32>,
+    /// Canali della traccia di partenza, se si sanno.
+    #[serde(default)]
+    pub channels: Option<u32>,
+}
+
+impl AudioTrack {
+    /// Canali del Dolby Digital: sotto i 256 kbps, o se la sorgente è stereo o
+    /// mono, si fa in stereo.
+    fn ac3_channels(&self, kbps: u32) -> &'static str {
+        if kbps < 256 || self.channels.is_some_and(|c| (1..=2).contains(&c)) {
+            "2"
+        } else {
+            "6"
+        }
+    }
+}
+
+/// Sottotitoli di testo, che tsMuxeR disegna come immagini.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextSubtitle {
+    /// Già in formato SRT.
+    Srt,
+    /// Altro formato (ASS, WebVTT...): si tiene il testo, senza stili.
+    Styled,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubtitleTrack {
     pub pid: u16,
     pub language: Option<String>,
+    /// Presente se sono testo e non immagini PGS.
+    #[serde(default)]
+    pub text: Option<TextSubtitle>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +157,42 @@ pub struct Reencode {
     /// a 4 (più lento e migliore). Per x264/x265 vale `preset`.
     #[serde(default = "default_quality")]
     pub quality: u8,
+    /// Porta il video a una misura standard.
+    #[serde(default)]
+    pub frame: Option<Frame>,
+}
+
+/// Come mettere il video in un fotogramma da Blu-ray.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Frame {
+    /// Misura a cui ridimensionare prima di aggiungere le bande.
+    pub scale: Option<(u32, u32)>,
+    /// Bande nere: sinistra, sopra, destra, sotto.
+    pub pad: [u32; 4],
+    /// Converte i colori della definizione standard in quelli dell'HD.
+    pub to_bt709: bool,
+}
+
+impl Frame {
+    fn ffmpeg_filters(&self) -> Vec<String> {
+        let mut f = Vec::new();
+        if let Some((w, h)) = self.scale {
+            let colors = if self.to_bt709 {
+                ":out_color_matrix=bt709"
+            } else {
+                ""
+            };
+            f.push(format!("scale={w}:{h}:flags=lanczos{colors}"));
+        }
+        let [l, t, r, b] = self.pad;
+        if self.pad != [0; 4] {
+            f.push(format!("pad=iw+{}:ih+{}:{l}:{t}", l + r, t + b));
+        }
+        if !f.is_empty() {
+            f.push(s("setsar=1"));
+        }
+        f
+    }
 }
 
 fn default_quality() -> u8 {
@@ -157,8 +221,23 @@ pub struct Segment {
     pub out_secs: f64,
 }
 
+/// File MKV di partenza. Nel lavoro i `pid` sono i numeri di traccia del file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MkvSource {
+    pub path: PathBuf,
+    /// Numero di traccia (usato da tsMuxeR) e indice del flusso (usato da FFmpeg).
+    pub indexes: Vec<(u16, usize)>,
+    /// Misura delle immagini in cui disegnare i sottotitoli di testo.
+    pub graphics: (u32, u32),
+    /// Il formato è tra quelli che le schede video sanno decodificare.
+    pub hw_decode: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobSpec {
+    /// Se presente si parte da questo file e non da `segments` e `playlist`.
+    #[serde(default)]
+    pub mkv: Option<MkvSource>,
     /// Pezzi del titolo, nell'ordine di riproduzione.
     pub segments: Vec<Segment>,
     /// Playlist `.mpls` del titolo: tsMuxeR la legge direttamente e rispetta
@@ -250,19 +329,20 @@ pub fn ffconcat_path(spec: &JobSpec) -> PathBuf {
 }
 
 fn ffmpeg_common(spec: &JobSpec) -> Vec<String> {
-    vec![
+    let mut a = vec![
         s("-hide_banner"),
         s("-nostats"),
         s("-y"),
         s("-progress"),
         s("pipe:1"),
-        s("-f"),
-        s("concat"),
-        s("-safe"),
-        s("0"),
-        s("-i"),
-        path_str(&ffconcat_path(spec)),
-    ]
+    ];
+    if let Some(m) = &spec.mkv {
+        a.extend([s("-i"), path_str(&m.path)]);
+    } else {
+        a.extend([s("-f"), s("concat"), s("-safe"), s("0"), s("-i")]);
+        a.push(path_str(&ffconcat_path(spec)));
+    }
+    a
 }
 
 /// Frequenza esatta per FFmpeg ("23.976" diventa "24000/1001").
@@ -286,6 +366,10 @@ pub fn concat_pids(spec: &JobSpec) -> Vec<u16> {
 
 /// Indice del flusso FFmpeg che corrisponde a un PID.
 fn pid_map(spec: &JobSpec, pid: u16) -> String {
+    if let Some(m) = &spec.mkv {
+        let i = m.indexes.iter().find(|(n, _)| *n == pid);
+        return format!("0:{}", i.map_or(0, |(_, i)| *i));
+    }
     let i = concat_pids(spec)
         .iter()
         .position(|p| *p == pid)
@@ -303,6 +387,10 @@ pub fn video_es_path(spec: &JobSpec) -> PathBuf {
 
 pub fn audio_es_path(spec: &JobSpec, pid: u16) -> PathBuf {
     spec.work_dir.join(format!("audio_{pid:04x}.ac3"))
+}
+
+pub fn subtitle_path(spec: &JobSpec, pid: u16) -> PathBuf {
+    spec.work_dir.join(format!("sottotitoli_{pid:04x}.srt"))
 }
 
 /// Opzioni dell'encoder per un flusso conforme allo standard Blu-ray.
@@ -367,6 +455,15 @@ pub fn encoder_params(
                 s("transfer=bt709"),
                 s("colormatrix=bt709"),
             ]);
+            if r.frame.is_some() {
+                // 4 fotogrammi di riferimento: il massimo a 1080p nel livello 4.1.
+                p.push(s("ref=4"));
+                // A 25 e 29,97 il Blu-ray prevede solo l'interlacciato: il video resta
+                // progressivo ma viene dichiarato così.
+                if matches!(video.fps.as_deref(), Some("25" | "29.97")) {
+                    p.push(s("fake-interlaced=1"));
+                }
+            }
         }
     }
     if let Some((n, stats)) = pass {
@@ -410,19 +507,27 @@ pub fn gpu_encoder_args(spec: &JobSpec, r: &Reencode) -> Vec<String> {
     };
     // NVEnc decodifica sulla scheda (NVDEC): un 4K HEVC 10 bit sul processore
     // rallenta molto. Gli altri leggono con il decoder software.
-    let reader = if r.encoder == Encoder::NvEnc {
+    // Da un MKV può arrivare un formato che la scheda non decodifica.
+    let decodable = spec.mkv.as_ref().is_none_or(|m| m.hw_decode);
+    let reader = if r.encoder == Encoder::NvEnc && decodable {
         "--avhw"
     } else {
         "--avsw"
     };
-    let mut a = vec![
-        s(reader),
-        s("--input-format"),
-        s("concat"),
-        s("--input-option"),
-        s("safe:0"),
-        s("-i"),
-        path_str(&ffconcat_path(spec)),
+    let mut a = vec![s(reader)];
+    if let Some(m) = &spec.mkv {
+        a.extend([s("-i"), path_str(&m.path)]);
+    } else {
+        a.extend([
+            s("--input-format"),
+            s("concat"),
+            s("--input-option"),
+            s("safe:0"),
+            s("-i"),
+            path_str(&ffconcat_path(spec)),
+        ]);
+    }
+    a.extend([
         s("--avsync"),
         s("forcecfr"),
         s("-c"),
@@ -438,7 +543,7 @@ pub fn gpu_encoder_args(spec: &JobSpec, r: &Reencode) -> Vec<String> {
         s("--aud"),
         s("--repeat-headers"),
         s("--pic-struct"),
-    ];
+    ]);
     match r.encoder {
         Encoder::NvEnc => {
             let p = ["P4", "P5", "P6", "P7", "P7"][q];
@@ -501,6 +606,14 @@ pub fn gpu_encoder_args(spec: &JobSpec, r: &Reencode) -> Vec<String> {
     if r.resize_720 && !spec.video.uhd {
         a.extend([s("--output-res"), s("1280x720")]);
     }
+    if let Some(f) = &r.frame {
+        if let Some((w, h)) = f.scale {
+            a.extend([s("--output-res"), format!("{w}x{h}")]);
+        }
+        if f.pad != [0; 4] {
+            a.extend([s("--vpp-pad"), f.pad.map(|p| p.to_string()).join(",")]);
+        }
+    }
     a.extend([s("-f"), s("raw"), s("-o"), path_str(&video_es_path(spec))]);
     a
 }
@@ -536,9 +649,10 @@ fn fmt_time(secs: f64) -> String {
 
 /// Contenuto del file `.meta` che descrive a tsMuxeR cosa mettere nel disco.
 pub fn tsmuxer_meta(spec: &JobSpec) -> String {
-    let sources = match &spec.playlist {
-        Some(pl) => format!("\"{}\"", path_str(pl)),
-        None => spec
+    let sources = match (&spec.mkv, &spec.playlist) {
+        (Some(m), _) => format!("\"{}\"", path_str(&m.path)),
+        (None, Some(pl)) => format!("\"{}\"", path_str(pl)),
+        (None, None) => spec
             .segments
             .iter()
             .map(|f| format!("\"{}\"", path_str(&f.path)))
@@ -548,7 +662,13 @@ pub fn tsmuxer_meta(spec: &JobSpec) -> String {
     let mut opts = vec![s(
         "MUXOPT --no-pcr-on-video-pid --new-audio-pes --vbr --vbv-len=500",
     )];
-    opts.push(s(if spec.video.uhd {
+    let video_codec = match &spec.reencode {
+        Some(r) if output_is_hevc(r, &spec.video) => VideoCodec::Hevc,
+        Some(_) => VideoCodec::Avc,
+        None => spec.video.codec,
+    };
+    // L'H.265 esiste solo nei Blu-ray UHD, anche a 1080p.
+    opts.push(s(if spec.video.uhd || video_codec == VideoCodec::Hevc {
         "--blu-ray-v3"
     } else {
         "--blu-ray"
@@ -559,11 +679,7 @@ pub fn tsmuxer_meta(spec: &JobSpec) -> String {
     }
     let mut lines = vec![opts.join(" ")];
 
-    let codec = tsmuxer_codec_video(match &spec.reencode {
-        Some(r) if output_is_hevc(r, &spec.video) => VideoCodec::Hevc,
-        Some(_) => VideoCodec::Avc,
-        None => spec.video.codec,
-    });
+    let codec = tsmuxer_codec_video(video_codec);
     if spec.reencode.is_some() {
         let mut l = format!(
             "{codec}, \"{}\", insertSEI, contSPS",
@@ -571,6 +687,17 @@ pub fn tsmuxer_meta(spec: &JobSpec) -> String {
         );
         if let Some(fps) = &spec.video.fps {
             l.push_str(&format!(", fps={fps}"));
+        }
+        lines.push(l);
+    } else if spec.mkv.is_some() {
+        let mut l = format!("{codec}, {sources}, track={}", spec.video.pid);
+        // Negli MKV le intestazioni stanno spesso solo all'inizio del file: il
+        // disco le vuole a ogni punto di accesso.
+        if matches!(video_codec, VideoCodec::Avc | VideoCodec::Hevc) {
+            l.push_str(", insertSEI, contSPS");
+            if let Some(fps) = &spec.video.fps {
+                l.push_str(&format!(", fps={fps}"));
+            }
         }
         lines.push(l);
     } else {
@@ -605,20 +732,78 @@ pub fn tsmuxer_meta(spec: &JobSpec) -> String {
             .as_deref()
             .map(|l| format!(", lang={l}"))
             .unwrap_or_default();
+        if sub.text.is_some() {
+            let (w, h) = spec.mkv.as_ref().map_or((1920, 1080), |m| m.graphics);
+            lines.push(format!(
+                "S_TEXT/UTF8, \"{}\", font-name=\"Arial\", font-size={}, \
+                 font-color=0xffffffff, bottom-offset={}, font-border={}, text-align=center, \
+                 video-width={w}, video-height={h}, fps={}{lang}",
+                path_str(&subtitle_path(spec, sub.pid)),
+                h * 55 / 1080,
+                h * 60 / 1080,
+                (h * 4 / 1080).max(2),
+                spec.video.fps.as_deref().unwrap_or("23.976"),
+            ));
+            continue;
+        }
         lines.push(format!("S_HDMV/PGS, {sources}, track={}{lang}", sub.pid));
     }
     lines.join("\n") + "\n"
 }
 
+/// Converte audio e sottotitoli di un MKV leggendo il file una volta sola.
+fn mkv_conversion_step(spec: &JobSpec) -> Option<Step> {
+    let mut outputs = Vec::new();
+    for t in &spec.audio {
+        let Some(kbps) = t.convert_to_ac3_kbps else {
+            continue;
+        };
+        outputs.extend([s("-map"), pid_map(spec, t.pid)]);
+        // Il file estratto non ha tempi: i silenzi si riempiono, così l'audio
+        // resta in sincrono anche se nell'MKV parte dopo il video.
+        outputs.extend([s("-af"), s("aresample=async=1:first_pts=0")]);
+        outputs.extend([s("-c:a"), s("ac3"), s("-b:a"), format!("{kbps}k")]);
+        outputs.extend([s("-ar"), s("48000"), s("-ac"), s(t.ac3_channels(kbps))]);
+        outputs.extend([s("-f"), s("ac3"), path_str(&audio_es_path(spec, t.pid))]);
+    }
+    for t in &spec.subtitles {
+        let codec = match t.text {
+            Some(TextSubtitle::Srt) => "copy",
+            Some(TextSubtitle::Styled) => "text",
+            None => continue,
+        };
+        outputs.extend([s("-map"), pid_map(spec, t.pid), s("-c:s"), s(codec)]);
+        outputs.extend([s("-f"), s("srt"), path_str(&subtitle_path(spec, t.pid))]);
+    }
+    if outputs.is_empty() {
+        return None;
+    }
+    let mut args = ffmpeg_common(spec);
+    args.extend(outputs);
+    Some(Step {
+        label: s("Conversione di audio e sottotitoli"),
+        tool: Tool::Ffmpeg,
+        args,
+        progress: ProgressKind::Ffmpeg {
+            duration_secs: spec.duration_secs,
+        },
+        weight: 0.1,
+        write_files: Vec::new(),
+    })
+}
+
 /// Traduce un lavoro nella sequenza di comandi da eseguire.
 pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
-    if spec.segments.is_empty() {
+    let concat = if spec.mkv.is_some() {
+        Vec::new()
+    } else if spec.segments.is_empty() {
         return Err(BuildError::NoFiles);
-    }
-    let concat = vec![(
-        ffconcat_path(spec),
-        ffconcat(&spec.segments, &concat_pids(spec)),
-    )];
+    } else {
+        vec![(
+            ffconcat_path(spec),
+            ffconcat(&spec.segments, &concat_pids(spec)),
+        )]
+    };
     let dur = spec.duration_secs;
     let mut steps = Vec::new();
 
@@ -677,6 +862,9 @@ pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
             if r.resize_720 && !spec.video.uhd {
                 filters.push(s("scale=1280:720"));
             }
+            if let Some(f) = &r.frame {
+                filters.extend(f.ffmpeg_filters());
+            }
             if !filters.is_empty() {
                 a.extend([s("-vf"), filters.join(",")]);
             }
@@ -716,8 +904,11 @@ pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
         }
     }
 
+    if spec.mkv.is_some() {
+        steps.extend(mkv_conversion_step(spec));
+    }
     // Nel file MKV l'audio HD entra così com'è: la conversione serve solo al disco.
-    let convert_audio = spec.output != Output::Mkv;
+    let convert_audio = spec.output != Output::Mkv && spec.mkv.is_none();
     for t in spec.audio.iter().filter(|_| convert_audio) {
         if let Some(kbps) = t.convert_to_ac3_kbps {
             let mut a = ffmpeg_common(spec);
@@ -733,9 +924,8 @@ pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
                 s("ac3"),
                 s("-b:a"),
                 format!("{kbps}k"),
-                // Sotto i 256 kbps il Dolby Digital si fa in stereo.
                 s("-ac"),
-                s(if kbps < 256 { "2" } else { "6" }),
+                s(t.ac3_channels(kbps)),
                 s("-f"),
                 s("ac3"),
             ]);
@@ -804,6 +994,7 @@ mod tests {
 
     fn spec(reencode: Option<Reencode>, output: Output) -> JobSpec {
         JobSpec {
+            mkv: None,
             segments: vec![
                 Segment {
                     path: PathBuf::from("/src/BDMV/STREAM/00001.m2ts"),
@@ -832,17 +1023,20 @@ mod tests {
                     codec: AudioCodec::TrueHd,
                     language: Some(s("eng")),
                     convert_to_ac3_kbps: None,
+                    channels: None,
                 },
                 AudioTrack {
                     pid: 0x1101,
                     codec: AudioCodec::DtsHd,
                     language: Some(s("ita")),
                     convert_to_ac3_kbps: Some(640),
+                    channels: None,
                 },
             ],
             subtitles: vec![SubtitleTrack {
                 pid: 0x1200,
                 language: Some(s("ita")),
+                text: None,
             }],
             reencode,
             output,
@@ -869,6 +1063,7 @@ mod tests {
             resize_720: false,
             deinterlace: false,
             quality: 3,
+            frame: None,
         }
     }
 
@@ -1035,6 +1230,7 @@ mod tests {
             resize_720: false,
             deinterlace: false,
             quality: 3,
+            frame: None,
         });
         let steps = build_steps(&sp).unwrap();
         let a = &steps[0].args;

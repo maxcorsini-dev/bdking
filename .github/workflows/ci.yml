@@ -51,6 +51,8 @@ jobs:
           $ffmpeg.DirectoryName >> $env:GITHUB_PATH
       - name: Ricodifica, audio e MKV
         run: cargo test -p bdr-job --test ffmpeg_e2e -- --ignored
+      - name: Da MKV a ISO
+        run: cargo test -p bdr-job --test mkv_to_disc -- --ignored --nocapture --test-threads 1
       - name: Disco completo
         run: cargo test -p bdr-job --test full_disc -- --ignored
       - name: Windows legge l'immagine ISO
