@@ -22,7 +22,7 @@ macos = { urls = ["https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/re
 license = "GPL-2.0"
 source = "https://codeberg.org/mbunkus/mkvtoolnix"
 binaries = ["mkvmerge"]
-required = true
+required = false
 version = "93.0"
 windows = { urls = ["https://mkvtoolnix.download/windows/releases/{version}/mkvtoolnix-64-bit-{version}.7z"] }
 linux = { urls = ["https://mkvtoolnix.download/appimage/MKVToolNix_GUI-{version}-x86_64.AppImage"] }
