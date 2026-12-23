@@ -53,6 +53,8 @@ jobs:
         run: cargo test -p bdr-job --test ffmpeg_e2e -- --ignored
       - name: Disco completo
         run: cargo test -p bdr-job --test full_disc -- --ignored
+      - name: Sincrono audio/video nella ricodifica
+        run: cargo test -p bdr-job --test sync_e2e -- --ignored
       - name: Windows legge l'immagine ISO
         run: |
           $ErrorActionPreference = "Stop"
