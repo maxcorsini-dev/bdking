@@ -19,7 +19,7 @@ def srt(name, lines):
     out = "".join(f"{i}\n{t(a)} --> {t(b)}\n{x}\n\n" for i, (a, b, x) in enumerate(lines, 1))
     pathlib.Path(name).write_text(out, encoding="utf-8")
 
-DUR = 6114
+DUR = 1200
 ff("-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=24:duration=30", "-f", "lavfi", "-i",
    "sine=sample_rate=48000:duration=30", "-f", "lavfi", "-i", "anoisesrc=r=48000:d=30",
    "-map", "0", "-map", "1", "-map", "2", "-map", "1", "-c:v", "libx264", "-preset", "ultrafast",
@@ -28,22 +28,26 @@ ff("-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=24:duration=30", "-f", "la
 ff("-stream_loop", "-1", "-i", "clip.mkv", "-t", str(DUR), "-map", "0", "-c", "copy", "film.mkv")
 print("film", os.path.getsize("film.mkv") / 1e9, "GB", flush=True)
 
-full = [(s, s + 2.5, f"Riga normale numero {s}\nseconda riga") for s in range(30, DUR - 60, 5)]
-srt("full.srt", full)
-srt("full2.srt", full)
-srt("sparse_early.srt", [(40, 43, "Uno"), (90, 93, "Due"), (3000, 3003, "Tre")])
-srt("sparse_late.srt", [(2400, 2403, "Uno"), (5000, 5003, "Due")])
-srt("one_early.srt", [(40, 43, "Uno")])
-pathlib.Path("empty.srt").write_text("")
-srt("tags.srt", [(40, 43, "{\\an8}<font color=\"#ffff00\"><i>Uno</i></font>"), (43, 46, "<i>Due"), (45, 50, ""), (60, 60, "Tre")])
+
+ff("-i", "film.mkv", "-map", "0:2", "-c", "copy", "-f", "truehd", "t.thd", "-map", "0:2", "-c:a", "ac3", "-b:a", "640k", "-f", "ac3", "core.ac3",
+   "-map", "0:1", "-c:a", "eac3", "-b:a", "448k", "e.mkv", "-map", "0:1", "-c:a", "eac3", "-b:a", "448k", "-f", "eac3", "e.ec3")
+ff("-i", "film.mkv", "-t", "1200", "-map", "0:0", "-map", "0:1", "-c:v", "copy", "-c:a", "eac3", "-b:a", "448k", "eac3.mkv")
+
+def interleave(thd, ac3, out):
+    """Come eac3to: un fotogramma AC3 ogni 1536 campioni, tra le unita' TrueHD da 40 campioni."""
+    a, b = pathlib.Path(thd).read_bytes(), pathlib.Path(ac3).read_bytes()
+    pa = pb = units = frames = 0
+    n = 2560
+    with open(out, "wb") as f:
+        while pa < len(a):
+            if units * 40 >= frames * 1536 and pb < len(b):
+                f.write(b[pb:pb+n]); pb += n; frames += 1
+            size = (int.from_bytes(a[pa:pa+2], "big") & 0xfff) * 2
+            f.write(a[pa:pa+size]); pa += size; units += 1
+    print(out, "unita", units, "frame ac3", frames, "resto ac3", len(b) - pb, flush=True)
+interleave("t.thd", "core.ac3", "mix.ac3")
 
 V = 'V_MPEG4/ISO/AVC, "film.mkv", insertSEI, contSPS, fps=24, track=1'
-A = ['A_AC3, "film.mkv", track=2, lang=ita, default', 'A_AC3, "film.mkv", track=3, lang=fre',
-     'A_AC3, "film.mkv", track=4, lang=fre']
-def sub(f):
-    return (f'S_TEXT/UTF8, "{f}", font-name="Arial", font-size=55, font-color=0xffffffff, '
-            'bottom-offset=60, font-border=4, text-align=center, video-width=1920, video-height=1080, fps=24, lang=ita')
-
 def run(name, tracks, limit=240):
     pathlib.Path("m.meta").write_text("\n".join(
         ["MUXOPT --no-pcr-on-video-pid --new-audio-pes --vbr --vbv-len=500 --blu-ray", *tracks]) + "\n", encoding="utf-8")
@@ -75,11 +79,14 @@ def run(name, tracks, limit=240):
             last = at
             print(f"  {at:6.1f}s ISO {size>>20} MB, {len(b)} byte: ...{b[-40:]!r}")
 
-run("solo audio e video", [V, *A])
-run("due sub normali", [V, *A, sub("full.srt"), sub("full2.srt")])
-run("tre sub, forzati presto", [V, *A, sub("full.srt"), sub("full2.srt"), sub("sparse_early.srt")])
-run("tre sub, forzati tardi", [V, *A, sub("full.srt"), sub("full2.srt"), sub("sparse_late.srt")])
-run("forzati una riga", [V, A[0], sub("one_early.srt")])
-run("forzati tardi da soli", [V, A[0], sub("sparse_late.srt")])
-run("vuoto", [V, A[0], sub("empty.srt")])
-run("tag", [V, A[0], sub("tags.srt")])
+
+def look():
+    r = subprocess.run([FF.replace("ffmpeg.exe", "ffprobe.exe"), "-v", "error", "-show_entries",
+        "stream=codec_name,channels,duration,start_time:format=duration", "-of", "csv", "bluray:" + str(W / "o.iso")], capture_output=True, text=True)
+    print(r.stdout, r.stderr[:1500], flush=True)
+run("due ac3", [V, 'A_AC3, "film.mkv", track=2', 'A_AC3, "film.mkv", track=4'], 60)
+run("solo truehd da mkv", [V, 'A_AC3, "film.mkv", track=3'], 60)
+run("truehd estratto", [V, 'A_AC3, "t.thd"'], 60)
+run("truehd con ac3", [V, 'A_AC3, "mix.ac3", lang=fre, default'], 90); look()
+ff("-i", "bluray:" + str(W / "o.iso"), "-map", "0:v", "-map", "0:a:0", "-t", "60", "-f", "null", "-") if (W / "o.iso").exists() else None
+run("eac3 da mkv", ['V_MPEG4/ISO/AVC, "eac3.mkv", insertSEI, contSPS, fps=24, track=1', 'A_AC3, "eac3.mkv", track=2'], 60); look()
