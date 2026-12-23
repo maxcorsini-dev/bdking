@@ -215,12 +215,16 @@ impl App {
             keep.iter_mut().take(1).for_each(|k| *k = true);
         }
         for (a, keep) in info.audio.iter().zip(keep) {
+            let mut size = m.size(a.number);
+            if size > 0 {
+                size += a.core_bytes(info.duration_secs);
+            }
             let mut t = mk(
                 Some(a.number),
                 TrackKind::Audio,
                 with_title(&a.codec_name(), a.title.as_ref()),
                 a.language.clone(),
-                disc_bytes(MkvTrackType::Audio, m.size(a.number)),
+                disc_bytes(MkvTrackType::Audio, size),
                 a.disc_codec,
             );
             t.track.keep = keep;
@@ -509,7 +513,7 @@ pub(crate) fn conversion_option(ui: &mut egui::Ui, t: &mut UiTrack) {
     let kbps = t.ac3_kbps.unwrap_or(640);
     if t.must_convert {
         ui.label(format!("Diventa Dolby Digital {kbps}k"))
-            .on_hover_text("Questo formato audio non esiste sui Blu-ray.");
+            .on_hover_text("Il Blu-ray non accetta questa traccia così com'è.");
         return;
     }
     let mut on = t.track.convert_kbps.is_some();

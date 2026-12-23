@@ -339,6 +339,14 @@ fn run_all(steps: &[Step], st: &Arc<JobState>, priority: Priority) -> Outcome {
         };
         match wait_with_progress(&mut child, step, st) {
             Ok(true) => {
+                for j in &step.joins {
+                    st.log("Aggiungo al TrueHD la parte Dolby Digital richiesta dai Blu-ray.");
+                    match j.apply(|| st.cancel.load(Ordering::Relaxed)) {
+                        Ok(()) => {}
+                        Err(_) if st.cancel.load(Ordering::Relaxed) => return Outcome::Cancelled,
+                        Err(e) => return Outcome::Failed(format!("traccia TrueHD: {e}")),
+                    }
+                }
                 if let Some(fix) = &step.startup {
                     // Il disco funziona anche senza: si vedrebbero solo i sottotitoli.
                     st.log(match fix.apply() {
@@ -521,6 +529,7 @@ mod tests {
             weight: 1.0,
             write_files: vec![],
             startup: None,
+            joins: vec![],
         };
         assert!(check_frames(&step, Some(147_934)).unwrap().contains("ok"));
         assert!(check_frames(&step, Some(141_000))

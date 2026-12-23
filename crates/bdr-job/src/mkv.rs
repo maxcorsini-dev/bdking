@@ -65,6 +65,8 @@ pub struct MkvAudio {
     pub disc_codec: Option<Codec>,
     pub channels: u32,
     pub sample_rate: u32,
+    /// Comincia prima del video, quindi l'inizio va tagliato.
+    pub early: bool,
     pub language: Option<String>,
     pub title: Option<String>,
 }
@@ -357,6 +359,7 @@ fn parse_probe(
                 disc_codec: disc_audio_codec(s),
                 channels: s.channels,
                 sample_rate: s.sample_rate.parse().unwrap_or(0),
+                early: false,
                 language,
                 title: s.tag("title"),
             }),
@@ -369,6 +372,13 @@ fn parse_probe(
                 title: s.tag("title"),
             }),
             _ => {}
+        }
+    }
+
+    let start = |n: u16| track_starts.iter().find(|(k, _)| *k == n).map(|(_, t)| *t);
+    if let Some(v) = video.as_ref().and_then(|v: &MkvVideo| start(v.number)) {
+        for a in &mut audio {
+            a.early = start(a.number).is_some_and(|t| v - t > MAX_EARLY_SECS);
         }
     }
 
@@ -699,13 +709,25 @@ fn hd_rate(fps: f64) -> &'static str {
 impl MkvAudio {
     /// Il Blu-ray non accetta questa traccia: va convertita per forza.
     pub fn must_convert(&self) -> bool {
-        self.disc_codec.is_none() || !matches!(self.sample_rate, 48_000 | 96_000 | 192_000)
+        self.disc_codec.is_none()
+            || !matches!(self.sample_rate, 48_000 | 96_000 | 192_000)
+            // Il TrueHD si può tagliare solo ogni decimo di secondo: andrebbe fuori sincrono.
+            || (self.early && self.disc_codec == Some(Codec::TrueHd))
     }
 
-    /// Sul Blu-ray questi formati vogliono anche una parte Dolby Digital che negli
-    /// MKV di solito manca: senza, molti lettori restano muti.
+    /// Sul Blu-ray il Dolby Digital Plus vuole anche una parte Dolby Digital che
+    /// negli MKV di solito manca: senza, molti lettori restano muti.
     pub fn better_converted(&self) -> bool {
-        matches!(self.disc_codec, Some(Codec::TrueHd | Codec::Eac3))
+        self.disc_codec == Some(Codec::Eac3)
+    }
+
+    /// Byte della parte Dolby Digital che si aggiunge al TrueHD.
+    pub fn core_bytes(&self, duration_secs: f64) -> u64 {
+        if self.disc_codec != Some(Codec::TrueHd) {
+            return 0;
+        }
+        let kbps = crate::truehd::core_kbps(self.channels);
+        (f64::from(kbps) * 125.0 * duration_secs) as u64
     }
 
     /// Velocità del Dolby Digital: per lo stereo bastano 192 kbit/s.

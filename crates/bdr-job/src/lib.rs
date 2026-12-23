@@ -15,12 +15,14 @@ pub mod hdr;
 pub mod mkv;
 pub mod runner;
 pub mod startup;
+pub mod truehd;
 
 use std::path::{Path, PathBuf};
 
 use bdr_tools::Tool;
 use serde::{Deserialize, Serialize};
 use startup::{StartSubtitles, StartupFix};
+use truehd::TrueHdJoin;
 
 pub use hdr::HdrMeta;
 
@@ -319,6 +321,8 @@ pub struct Step {
     pub write_files: Vec<(PathBuf, String)>,
     /// Correzione da fare al disco quando il programma ha finito.
     pub startup: Option<StartupFix>,
+    /// Tracce TrueHD da completare alla fine del passo.
+    pub joins: Vec<TrueHdJoin>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -597,6 +601,20 @@ pub fn audio_es_path(spec: &JobSpec, pid: u16) -> PathBuf {
 
 pub fn subtitle_path(spec: &JobSpec, pid: u16) -> PathBuf {
     spec.work_dir.join(format!("sottotitoli_{pid:04x}.srt"))
+}
+
+/// Tracce TrueHD di un MKV copiate nel disco: vanno unite a una versione Dolby Digital.
+fn truehd_join(spec: &JobSpec, a: &AudioTrack) -> Option<TrueHdJoin> {
+    if spec.mkv.is_none() || a.codec != AudioCodec::TrueHd || a.convert_to_ac3_kbps.is_some() {
+        return None;
+    }
+    let file = |ext: &str| spec.work_dir.join(format!("truehd_{:04x}.{ext}", a.pid));
+    Some(TrueHdJoin {
+        truehd: file("thd"),
+        core: file("core.ac3"),
+        core_kbps: truehd::core_kbps(a.channels.unwrap_or(6)),
+        out: file("ac3"),
+    })
 }
 
 /// File in cui FFmpeg copia una traccia dell'MKV tagliandone l'inizio, con il
@@ -951,6 +969,8 @@ pub fn tsmuxer_meta(spec: &JobSpec) -> String {
                 "A_AC3, \"{}\"{lang}",
                 path_str(&audio_es_path(spec, a.pid))
             ));
+        } else if let Some(j) = truehd_join(spec, a) {
+            lines.push(format!("A_AC3, \"{}\"{lang}", path_str(&j.out)));
         } else if let Some((path, _)) = extracted_path(spec, a.pid) {
             lines.push(format!(
                 "{}, \"{}\"{lang}",
@@ -1021,10 +1041,23 @@ fn mkv_conversion_step(spec: &JobSpec) -> Option<Step> {
     } else {
         Vec::new()
     };
+    let mut joins = Vec::new();
+    for a in &spec.audio {
+        let Some(j) = truehd_join(spec, a) else {
+            continue;
+        };
+        outputs.extend([s("-map"), pid_map(spec, a.pid), s("-c"), s("copy")]);
+        outputs.extend([s("-f"), s("truehd"), path_str(&j.truehd)]);
+        outputs.extend([s("-map"), pid_map(spec, a.pid), s("-c:a"), s("ac3")]);
+        outputs.extend([s("-b:a"), format!("{}k", j.core_kbps), s("-ar"), s("48000")]);
+        outputs.extend([s("-ac"), s(a.ac3_channels(j.core_kbps))]);
+        outputs.extend([s("-f"), s("ac3"), path_str(&j.core)]);
+        joins.push(j);
+    }
     let copied = spec
         .audio
         .iter()
-        .filter(|a| a.convert_to_ac3_kbps.is_none());
+        .filter(|a| a.convert_to_ac3_kbps.is_none() && truehd_join(spec, a).is_none());
     let pgs = spec.subtitles.iter().filter(|t| t.text.is_none());
     for pid in copied.map(|a| a.pid).chain(pgs.map(|t| t.pid)) {
         if let Some((path, format)) = extracted_path(spec, pid) {
@@ -1071,6 +1104,7 @@ fn mkv_conversion_step(spec: &JobSpec) -> Option<Step> {
         weight: 0.1,
         write_files: Vec::new(),
         startup: None,
+        joins,
     })
 }
 
@@ -1103,6 +1137,7 @@ pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
                 weight: 0.15 / n as f64,
                 write_files: vec![(meta_path, piece_meta(spec, i))],
                 startup: None,
+                joins: Vec::new(),
             });
         }
     }
@@ -1117,6 +1152,7 @@ pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
             weight: 0.1,
             write_files: vec![(meta_path, intermediate_meta(spec))],
             startup: None,
+            joins: Vec::new(),
         });
     }
 
@@ -1131,6 +1167,7 @@ pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
             weight: 1.0,
             write_files: concat.clone(),
             startup: None,
+            joins: Vec::new(),
         });
     } else if let Some(r) = &spec.reencode {
         let out = video_es_path(spec);
@@ -1215,6 +1252,7 @@ pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
                 weight: if first_of_two { 0.6 } else { 1.0 },
                 write_files: concat.clone(),
                 startup: None,
+                joins: Vec::new(),
             });
         }
     }
@@ -1263,6 +1301,7 @@ pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
                 weight: 0.05,
                 write_files: concat.clone(),
                 startup: None,
+                joins: Vec::new(),
             });
         }
     }
@@ -1281,6 +1320,7 @@ pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
                     disc: spec.out_path.clone(),
                     subtitles: start_subtitles(spec),
                 }),
+                joins: Vec::new(),
             });
         }
         Output::Mkv => {
@@ -1320,6 +1360,7 @@ pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
                 weight: 0.15,
                 write_files: concat.clone(),
                 startup: None,
+                joins: Vec::new(),
             });
         }
     }

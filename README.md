@@ -84,10 +84,11 @@ quello che serve:
 - **Video:** copiato com'è se codec, misura, cadenza e livello sono da Blu-ray.
   Altrimenti diventa H.264 a 1080p (o 720p), oppure H.265 per 4K e HDR, con le bande nere al
   posto dei bordi tagliati.
-- **Audio:** Dolby Digital e DTS restano com'erano. AAC, FLAC, Opus e simili
-  diventano Dolby Digital. Dolby Digital Plus e TrueHD si convertono di norma,
-  perché negli MKV manca quasi sempre la parte Dolby Digital che i lettori
-  richiedono; si può togliere la spunta.
+- **Audio:** Dolby Digital, DTS e TrueHD restano com'erano. Al TrueHD bdking
+  aggiunge la parte Dolby Digital che il Blu-ray richiede e che negli MKV manca.
+  AAC, FLAC, Opus e simili diventano Dolby Digital. Il Dolby Digital Plus si
+  converte di norma, perché molti lettori non lo leggono da solo; si può togliere
+  la spunta.
 - **Sottotitoli:** i PGS si copiano. SRT, ASS e WebVTT vengono disegnati come
   immagini, senza gli stili dell'ASS. I VobSub dei DVD non sono supportati.
 

@@ -294,6 +294,27 @@ fn late_video_stays_in_sync() {
     check_sync("video", "1", "0", "adelay=2000:all=1", 1.0);
 }
 
+/// Unisce video e audio sullo stesso orologio e cerca dove finisce il silenzio.
+fn silence_end(clip: &Path, track: usize) -> f64 {
+    let out = Command::new("ffmpeg")
+        .args(["-hide_banner", "-i"])
+        .arg(clip)
+        .args(["-map", "0:v", "-map", &format!("0:a:{track}")])
+        .args([
+            "-af",
+            "aresample=async=1:first_pts=0,silencedetect=n=-40dB:d=0.3",
+        ])
+        .args(["-f", "null", "-"])
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    log.split("silence_end: ")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("nessun silenzio iniziale\n{log}"))
+}
+
 /// `expected`: secondi tra il primo fotogramma e l'inizio del suono.
 fn check_sync(name: &str, video_at: &str, audio_at: &str, filter: &str, expected: f64) {
     let dir = temp(name);
@@ -312,25 +333,7 @@ fn check_sync(name: &str, video_at: &str, audio_at: &str, filter: &str, expected
     let (_, codecs, clip) = read_disc(&c.out_path);
     assert_eq!(codecs, [Codec::Avc, Codec::Ac3, Codec::Ac3]);
     for track in 0..2 {
-        // Unisce video e audio sullo stesso orologio e cerca dove finisce il silenzio.
-        let out = Command::new("ffmpeg")
-            .args(["-hide_banner", "-i"])
-            .arg(&clip)
-            .args(["-map", "0:v", "-map", &format!("0:a:{track}")])
-            .args([
-                "-af",
-                "aresample=async=1:first_pts=0,silencedetect=n=-40dB:d=0.3",
-            ])
-            .args(["-f", "null", "-"])
-            .output()
-            .unwrap();
-        let log = String::from_utf8_lossy(&out.stderr);
-        let end: f64 = log
-            .split("silence_end: ")
-            .nth(1)
-            .and_then(|s| s.split_whitespace().next())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or_else(|| panic!("nessun silenzio iniziale\n{log}"));
+        let end = silence_end(&clip, track);
         assert!((end - expected).abs() < 0.06, "traccia {track}: {end}");
     }
     std::fs::remove_dir_all(dir).unwrap();
@@ -365,5 +368,45 @@ fn uhd_hdr_mkv_is_copied() {
     let st = disc.titles[0].playlist.streams().unwrap();
     assert!(st.video[0].is_uhd());
     println!("HDR: {:?}", st.video[0].dynamic_range_name());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Un TrueHD da solo blocca tsMuxeR: nel disco deve arrivare con la parte Dolby
+/// Digital, intatto e in sincrono anche se comincia dopo il video.
+#[test]
+#[ignore]
+fn truehd_gets_its_dolby_digital_part() {
+    let dir = temp("truehd");
+    ffmpeg(
+        &dir,
+        "-f lavfi -i testsrc2=size=1920x1080:rate=24:duration=20 \
+         -itsoffset 1 -f lavfi -i sine=frequency=440:sample_rate=48000:duration=15 \
+         -map 0:v -map 1:a -map 1:a -c:v libx264 -preset ultrafast -pix_fmt yuv420p -g 24 \
+         -af adelay=1000:all=1 -c:a:0 truehd -ac:a:0 6 -c:a:1 ac3 -b:a:1 192k -strict -2 film.mkv",
+    );
+    let info = MkvInfo::open(&dir.join("film.mkv")).unwrap();
+    assert!(!info.audio[0].must_convert() && !info.audio[0].better_converted());
+    let c = choices(&info, &dir, Output::BdmvFolder);
+    run(&info, &c);
+    let (_, codecs, clip) = read_disc(&c.out_path);
+    assert_eq!(codecs, [Codec::Avc, Codec::TrueHd, Codec::Ac3]);
+    let probe = tool(
+        "ffprobe",
+        &dir,
+        &format!(
+            "-v error -show_entries stream=codec_name -of csv=p=0 {}",
+            clip.display()
+        ),
+    );
+    println!("{probe}");
+    assert_eq!(probe.matches("truehd").count(), 1, "{probe}");
+    assert_eq!(probe.matches("ac3").count(), 2, "{probe}");
+    // Il TrueHD è senza perdita: decodificato, è identico.
+    let md5 = |input: &str| ffmpeg(&dir, &format!("-i {input} -map 0:a:0 -f md5 -"));
+    assert_eq!(md5("film.mkv"), md5(&clip.display().to_string()));
+    for track in 0..3 {
+        let end = silence_end(&clip, track);
+        assert!((end - 2.0).abs() < 0.06, "traccia {track}: {end}");
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
