@@ -153,20 +153,25 @@ fn case(name: &str, reencode: bool) {
     let tsm = tsmuxer.to_str().unwrap();
     run(tsm, &[meta.to_str().unwrap(), src.to_str().unwrap()]);
 
-    // 3. Playlist con due pezzi tagliati a metà di un GOP:
-    //    10.5-30.5 s e 40.5-55.5 s della sorgente.
+    // 3. Playlist con due pezzi che iniziano su un fotogramma chiave (ogni
+    //    24 fotogrammi, cioè ogni 1.001 s) e finiscono dove capita:
+    //    10.010-30.030 s e 40.040-55.055 s della sorgente. Come nei dischi veri,
+    //    dove ogni pezzo parte da un punto d'ingresso.
     let disc = Disc::open(&src).unwrap();
     let first = &disc.titles[0].playlist.items[0];
     let clip = first.clip.clone();
     let base = first.in_time;
-    let at = |s: f64| base + (s * TICKS) as u32;
+    let at = |s: f64| base + (s * TICKS).round() as u32;
     let streams: Vec<support::Stream> = vec![
         (support::VIDEO, 0x1b, ""),
         (0x1100, 0x81, "eng"),
         (0x1101, 0x81, "ita"),
     ];
     let pl = support::mpls(
-        &[(&clip, at(10.5), at(30.5)), (&clip, at(40.5), at(55.5))],
+        &[
+            (&clip, at(10.010), at(30.030)),
+            (&clip, at(40.040), at(55.055)),
+        ],
         &streams,
     );
     support::write_playlist(&src, "00800", &pl);
@@ -176,7 +181,7 @@ fn case(name: &str, reencode: bool) {
         .iter()
         .find(|t| t.name.eq_ignore_ascii_case("00800.mpls"))
         .expect("playlist 00800");
-    assert!((title.playlist.duration_secs() - 35.0).abs() < 0.01);
+    assert!((title.playlist.duration_secs() - 35.035).abs() < 0.01);
 
     // 4. Ricodifica con x264, la prima traccia audio convertita e la seconda copiata.
     let out = dir.join("RISULTATO");
@@ -188,6 +193,8 @@ fn case(name: &str, reencode: bool) {
                 path: g.path,
                 in_secs: g.in_secs,
                 out_secs: g.out_secs,
+                clip_start_secs: g.clip_start_secs,
+                clip_end_secs: g.clip_end_secs,
             })
             .collect(),
         playlist: Some(disc.playlist_path(title)),
@@ -262,21 +269,22 @@ fn case(name: &str, reencode: bool) {
     let mut f = probe.trim().split(',');
     assert_eq!(f.next(), Some("24000/1001"), "fps cambiati: {probe}");
     let frames: f64 = f.next().unwrap().parse().unwrap();
-    let expected = 35.0 * 24000.0 / 1001.0;
+    let expected = 35.035 * 24000.0 / 1001.0;
     assert!(
         (frames - expected).abs() <= 2.0,
         "fotogrammi {frames}, attesi {expected:.0}\n{log}"
     );
 
     // Istanti del risultato dove la sorgente è a .15 e .85 di un secondo.
+    // Primo pezzo: sorgente = 10.010 + t. Secondo: sorgente = 40.040 + (t - 20.020).
     for (t, src_t) in [
-        (1.65, 12.15),
-        (2.35, 12.85),
-        (13.65, 24.15),
-        (20.65, 41.15),
-        (21.35, 41.85),
-        (29.65, 50.15),
-        (30.35, 50.85),
+        (2.14, 12.15),
+        (2.84, 12.85),
+        (14.14, 24.15),
+        (21.13, 41.15),
+        (21.83, 41.85),
+        (30.13, 50.15),
+        (30.83, 50.85),
     ] {
         let want = (src_t as u32) % 10;
         assert_eq!(video_digit(&m2ts, t), want, "video a {t} s\n{log}");

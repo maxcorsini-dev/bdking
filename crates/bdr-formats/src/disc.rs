@@ -71,6 +71,9 @@ pub struct Segment {
     pub path: PathBuf,
     pub in_secs: f64,
     pub out_secs: f64,
+    /// Inizio e fine del clip intero (dal CLPI), sullo stesso orologio.
+    pub clip_start_secs: Option<f64>,
+    pub clip_end_secs: Option<f64>,
 }
 
 impl Title {
@@ -234,10 +237,19 @@ impl Disc {
             .playlist
             .items
             .iter()
-            .map(|i| Segment {
-                path: self.clip_path(&i.clip),
-                in_secs: ticks_to_secs(u64::from(i.in_time)),
-                out_secs: ticks_to_secs(u64::from(i.out_time)),
+            .map(|i| {
+                let meta = self.clips.get(&i.clip);
+                Segment {
+                    path: self.clip_path(&i.clip),
+                    in_secs: ticks_to_secs(u64::from(i.in_time)),
+                    out_secs: ticks_to_secs(u64::from(i.out_time)),
+                    clip_start_secs: meta
+                        .and_then(|m| m.start)
+                        .map(|s| ticks_to_secs(u64::from(s))),
+                    clip_end_secs: meta
+                        .and_then(|m| m.end)
+                        .map(|s| ticks_to_secs(u64::from(s))),
+                }
             })
             .collect()
     }
