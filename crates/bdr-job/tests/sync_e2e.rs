@@ -109,8 +109,18 @@ fn audio_digit(file: &Path, t: f64, track: usize) -> u32 {
 
 #[test]
 #[ignore]
+fn direct_copy_of_cut_pieces_stays_in_sync() {
+    case("copia", false);
+}
+
+#[test]
+#[ignore]
 fn reencode_of_cut_pieces_stays_in_sync() {
-    let dir = temp("sincrono");
+    case("ricodifica", true);
+}
+
+fn case(name: &str, reencode: bool) {
+    let dir = temp(name);
 
     // 1. Sorgente di 60 s: luminosità e tono cambiano ogni secondo.
     let ts = dir.join("film.ts");
@@ -195,7 +205,7 @@ fn reencode_of_cut_pieces_stays_in_sync() {
                 pid: 0x1100,
                 codec: AudioCodec::Ac3,
                 language: Some("eng".into()),
-                convert_to_ac3_kbps: Some(384),
+                convert_to_ac3_kbps: reencode.then_some(384),
             },
             AudioTrack {
                 pid: 0x1101,
@@ -205,7 +215,7 @@ fn reencode_of_cut_pieces_stays_in_sync() {
             },
         ],
         subtitles: Vec::new(),
-        reencode: Some(Reencode {
+        reencode: reencode.then(|| Reencode {
             encoder: Encoder::X264,
             video_kbps: 4000,
             two_pass: false,
@@ -255,7 +265,7 @@ fn reencode_of_cut_pieces_stays_in_sync() {
     let expected = 35.0 * 24000.0 / 1001.0;
     assert!(
         (frames - expected).abs() <= 2.0,
-        "fotogrammi {frames}, attesi {expected:.0}"
+        "fotogrammi {frames}, attesi {expected:.0}\n{log}"
     );
 
     // Istanti del risultato dove la sorgente è a .15 e .85 di un secondo.
@@ -269,7 +279,7 @@ fn reencode_of_cut_pieces_stays_in_sync() {
         (30.35, 50.85),
     ] {
         let want = (src_t as u32) % 10;
-        assert_eq!(video_digit(&m2ts, t), want, "video a {t} s");
+        assert_eq!(video_digit(&m2ts, t), want, "video a {t} s\n{log}");
         assert_eq!(audio_digit(&m2ts, t, 0), want, "audio convertito a {t} s");
         assert_eq!(audio_digit(&m2ts, t, 1), want, "audio copiato a {t} s");
     }
