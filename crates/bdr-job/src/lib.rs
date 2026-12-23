@@ -221,6 +221,24 @@ pub struct Segment {
     pub path: PathBuf,
     pub in_secs: f64,
     pub out_secs: f64,
+    /// Inizio e fine del clip intero (dal CLPI): servono a capire se il pezzo
+    /// usa tutto il file o solo una parte.
+    #[serde(default)]
+    pub clip_start_secs: Option<f64>,
+    #[serde(default)]
+    pub clip_end_secs: Option<f64>,
+}
+
+impl Segment {
+    /// `true` se il pezzo usa il clip dall'inizio alla fine (entro mezzo fotogramma).
+    pub fn is_whole_clip(&self) -> bool {
+        match (self.clip_start_secs, self.clip_end_secs) {
+            (Some(a), Some(b)) => {
+                (self.in_secs - a).abs() < 0.02 && (self.out_secs - b).abs() < 0.02
+            }
+            _ => true,
+        }
+    }
 }
 
 /// File MKV di partenza. Nel lavoro i `pid` sono i numeri di traccia del file.
@@ -343,6 +361,162 @@ pub fn ffconcat_path(spec: &JobSpec) -> PathBuf {
     spec.work_dir.join("titolo.ffconcat")
 }
 
+/// `true` se tsMuxeR non può leggere il titolo direttamente dalla playlist.
+///
+/// tsMuxeR legge dalla playlist solo l'elenco dei file e copia ogni clip per
+/// intero, ignorando inizio e fine dei pezzi (verificato con tsMuxeR 2.7).
+/// Se un pezzo usa solo una parte del clip, o lo stesso clip torna più volte,
+/// bdking taglia prima ogni pezzo con tsMuxeR e poi li unisce.
+pub fn needs_cutting(spec: &JobSpec) -> bool {
+    if spec.playlist.is_none() {
+        return false;
+    }
+    let partial = spec.segments.iter().any(|g| !g.is_whole_clip());
+    let repeated = spec
+        .segments
+        .iter()
+        .enumerate()
+        .any(|(i, g)| spec.segments[..i].iter().any(|h| h.path == g.path));
+    partial || repeated
+}
+
+pub fn piece_path(spec: &JobSpec, i: usize) -> PathBuf {
+    spec.work_dir.join(format!("pezzo_{i:03}.m2ts"))
+}
+
+/// Da dove tsMuxeR legge le tracce del titolo, e con quali PID.
+pub struct Source {
+    /// Elenco dei file per il `.meta`, già tra virgolette e uniti con `+`.
+    pub files: String,
+    /// PID originale -> PID nei file da leggere.
+    pids: Vec<(u16, u16)>,
+}
+
+impl Source {
+    pub fn pid(&self, original: u16) -> u16 {
+        self.pids
+            .iter()
+            .find(|(o, _)| *o == original)
+            .map(|(_, n)| *n)
+            .unwrap_or(original)
+    }
+}
+
+/// Tracce copiate in ogni pezzo tagliato, nell'ordine del `.meta`, con i PID che
+/// tsMuxeR assegna: video 0x1011 e seguenti, audio 0x1100 e seguenti,
+/// sottotitoli 0x1200 e seguenti.
+fn piece_tracks(spec: &JobSpec) -> Vec<(String, u16, u16)> {
+    let mut v = Vec::new();
+    let vcodec = tsmuxer_codec_video(spec.video.codec);
+    v.push((s(vcodec), spec.video.pid, 0x1011));
+    for (j, pid) in spec.extra_video_pids.iter().enumerate() {
+        v.push((s(vcodec), *pid, 0x1012 + j as u16));
+    }
+    for (k, a) in spec.audio.iter().enumerate() {
+        v.push((s(tsmuxer_codec_audio(a.codec)), a.pid, 0x1100 + k as u16));
+    }
+    for (k, t) in spec.subtitles.iter().enumerate() {
+        v.push((s("S_HDMV/PGS"), t.pid, 0x1200 + k as u16));
+    }
+    v
+}
+
+pub fn source(spec: &JobSpec) -> Source {
+    if needs_cutting(spec) {
+        let files = (0..spec.segments.len())
+            .map(|i| format!("\"{}\"", path_str(&piece_path(spec, i))))
+            .collect::<Vec<_>>()
+            .join("+");
+        let pids = piece_tracks(spec)
+            .into_iter()
+            .map(|(_, o, n)| (o, n))
+            .collect();
+        return Source { files, pids };
+    }
+    let files = match (&spec.mkv, &spec.playlist) {
+        (Some(m), _) => format!("\"{}\"", path_str(&m.path)),
+        (None, Some(pl)) => format!("\"{}\"", path_str(pl)),
+        (None, None) => spec
+            .segments
+            .iter()
+            .map(|f| format!("\"{}\"", path_str(&f.path)))
+            .collect::<Vec<_>>()
+            .join("+"),
+    };
+    Source {
+        files,
+        pids: Vec::new(),
+    }
+}
+
+/// `.meta` che taglia un pezzo dal suo clip.
+pub fn piece_meta(spec: &JobSpec, i: usize) -> String {
+    let g = &spec.segments[i];
+    let mut opt = s("MUXOPT --no-pcr-on-video-pid --new-audio-pes --vbr --vbv-len=500");
+    if !g.is_whole_clip() {
+        let start = g.clip_start_secs.unwrap_or(g.in_secs);
+        let ms = |t: f64| ((t - start) * 1000.0).round().max(0.0) as u64;
+        opt.push_str(&format!(
+            " --cut-start={}ms --cut-end={}ms",
+            ms(g.in_secs),
+            ms(g.out_secs)
+        ));
+    }
+    let mut lines = vec![opt];
+    let file = path_str(&g.path);
+    for (codec, pid, _) in piece_tracks(spec) {
+        lines.push(format!("{codec}, \"{file}\", track={pid}"));
+    }
+    lines.join("\n") + "\n"
+}
+
+/// `true` se il lavoro passa da un file intermedio creato da tsMuxeR.
+///
+/// Per ricodificare il video o convertire l'audio di un disco, tsMuxeR legge
+/// prima la playlist e scrive in un unico `.m2ts` il video e le tracce audio
+/// da convertire, con gli stessi tagli della copia diretta. Leggere i pezzi
+/// con l'elenco `ffconcat` faceva rientrare all'inizio di un pezzo i
+/// fotogrammi tra il fotogramma chiave precedente e il punto d'inizio, e il
+/// video si spostava rispetto all'audio.
+pub fn uses_intermediate(spec: &JobSpec) -> bool {
+    spec.playlist.is_some()
+        && spec.output != Output::Mkv
+        && (spec.reencode.is_some() || spec.audio.iter().any(|a| a.convert_to_ac3_kbps.is_some()))
+}
+
+pub fn intermediate_path(spec: &JobSpec) -> PathBuf {
+    spec.work_dir.join("titolo.m2ts")
+}
+
+/// Tracce audio copiate nel file intermedio: quelle da convertire.
+fn intermediate_audio(spec: &JobSpec) -> impl Iterator<Item = &AudioTrack> {
+    spec.audio
+        .iter()
+        .filter(|a| a.convert_to_ac3_kbps.is_some())
+}
+
+/// Contenuto del `.meta` per il file intermedio.
+pub fn intermediate_meta(spec: &JobSpec) -> String {
+    let source = source(spec);
+    let src = &source.files;
+    let mut lines = vec![s(
+        "MUXOPT --no-pcr-on-video-pid --new-audio-pes --vbr --vbv-len=500",
+    )];
+    lines.push(format!(
+        "{}, {src}, track={}",
+        tsmuxer_codec_video(spec.video.codec),
+        source.pid(spec.video.pid)
+    ));
+    for a in intermediate_audio(spec) {
+        lines.push(format!(
+            "{}, {src}, track={}",
+            tsmuxer_codec_audio(a.codec),
+            source.pid(a.pid)
+        ));
+    }
+    lines.join("\n") + "\n"
+}
+
 fn ffmpeg_common(spec: &JobSpec) -> Vec<String> {
     let mut a = vec![
         s("-hide_banner"),
@@ -353,9 +527,17 @@ fn ffmpeg_common(spec: &JobSpec) -> Vec<String> {
     ];
     if let Some(m) = &spec.mkv {
         a.extend([s("-i"), path_str(&m.path)]);
+    } else if uses_intermediate(spec) {
+        a.extend([s("-i"), path_str(&intermediate_path(spec))]);
     } else {
-        a.extend([s("-f"), s("concat"), s("-safe"), s("0"), s("-i")]);
-        a.push(path_str(&ffconcat_path(spec)));
+        a.extend([
+            s("-f"),
+            s("concat"),
+            s("-safe"),
+            s("0"),
+            s("-i"),
+            path_str(&ffconcat_path(spec)),
+        ]);
     }
     a
 }
@@ -379,11 +561,20 @@ pub fn concat_pids(spec: &JobSpec) -> Vec<u16> {
     v
 }
 
-/// Indice del flusso FFmpeg che corrisponde a un PID.
+/// Flusso FFmpeg che corrisponde a un PID.
 fn pid_map(spec: &JobSpec, pid: u16) -> String {
     if let Some(m) = &spec.mkv {
         let i = m.indexes.iter().find(|(n, _)| *n == pid);
         return format!("0:{}", i.map_or(0, |(_, i)| *i));
+    }
+    if uses_intermediate(spec) {
+        if pid == spec.video.pid {
+            return s("0:v:0");
+        }
+        let k = intermediate_audio(spec)
+            .position(|a| a.pid == pid)
+            .unwrap_or(0);
+        return format!("0:a:{k}");
     }
     let i = concat_pids(spec)
         .iter()
@@ -549,6 +740,8 @@ pub fn gpu_encoder_args(spec: &JobSpec, r: &Reencode) -> Vec<String> {
     let mut a = vec![s(reader)];
     if let Some(m) = &spec.mkv {
         a.extend([s("-i"), path_str(&m.path)]);
+    } else if uses_intermediate(spec) {
+        a.extend([s("-i"), path_str(&intermediate_path(spec))]);
     } else {
         a.extend([
             s("--input-format"),
@@ -690,16 +883,8 @@ fn fmt_time(secs: f64) -> String {
 
 /// Contenuto del file `.meta` che descrive a tsMuxeR cosa mettere nel disco.
 pub fn tsmuxer_meta(spec: &JobSpec) -> String {
-    let sources = match (&spec.mkv, &spec.playlist) {
-        (Some(m), _) => format!("\"{}\"", path_str(&m.path)),
-        (None, Some(pl)) => format!("\"{}\"", path_str(pl)),
-        (None, None) => spec
-            .segments
-            .iter()
-            .map(|f| format!("\"{}\"", path_str(&f.path)))
-            .collect::<Vec<_>>()
-            .join("+"),
-    };
+    let source = source(spec);
+    let sources = &source.files;
     let mut opts = vec![s(
         "MUXOPT --no-pcr-on-video-pid --new-audio-pes --vbr --vbv-len=500",
     )];
@@ -742,9 +927,12 @@ pub fn tsmuxer_meta(spec: &JobSpec) -> String {
         }
         lines.push(l);
     } else {
-        lines.push(format!("{codec}, {sources}, track={}", spec.video.pid));
+        lines.push(format!(
+            "{codec}, {sources}, track={}",
+            source.pid(spec.video.pid)
+        ));
         for pid in &spec.extra_video_pids {
-            lines.push(format!("{codec}, {sources}, track={pid}"));
+            lines.push(format!("{codec}, {sources}, track={}", source.pid(*pid)));
         }
     }
 
@@ -773,7 +961,7 @@ pub fn tsmuxer_meta(spec: &JobSpec) -> String {
             lines.push(format!(
                 "{}, {sources}, track={}{lang}",
                 tsmuxer_codec_audio(a.codec),
-                a.pid
+                source.pid(a.pid)
             ));
         }
     }
@@ -802,7 +990,10 @@ pub fn tsmuxer_meta(spec: &JobSpec) -> String {
             lines.push(format!("S_HDMV/PGS, \"{}\"{lang}", path_str(&path)));
             continue;
         }
-        lines.push(format!("S_HDMV/PGS, {sources}, track={}{lang}", sub.pid));
+        lines.push(format!(
+            "S_HDMV/PGS, {sources}, track={}{lang}",
+            source.pid(sub.pid)
+        ));
     }
     lines.join("\n") + "\n"
 }
@@ -889,6 +1080,8 @@ pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
         Vec::new()
     } else if spec.segments.is_empty() {
         return Err(BuildError::NoFiles);
+    } else if uses_intermediate(spec) {
+        Vec::new()
     } else {
         vec![(
             ffconcat_path(spec),
@@ -897,6 +1090,35 @@ pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
     };
     let dur = spec.duration_secs;
     let mut steps = Vec::new();
+
+    if needs_cutting(spec) {
+        let n = spec.segments.len();
+        for i in 0..n {
+            let meta_path = spec.work_dir.join(format!("pezzo_{i:03}.meta"));
+            steps.push(Step {
+                label: format!("Taglio del pezzo {} di {n}", i + 1),
+                tool: Tool::TsMuxer,
+                args: vec![path_str(&meta_path), path_str(&piece_path(spec, i))],
+                progress: ProgressKind::TsMuxer,
+                weight: 0.15 / n as f64,
+                write_files: vec![(meta_path, piece_meta(spec, i))],
+                startup: None,
+            });
+        }
+    }
+
+    if uses_intermediate(spec) {
+        let meta_path = spec.work_dir.join("titolo.meta");
+        steps.push(Step {
+            label: s("Estrazione del film dal disco"),
+            tool: Tool::TsMuxer,
+            args: vec![path_str(&meta_path), path_str(&intermediate_path(spec))],
+            progress: ProgressKind::TsMuxer,
+            weight: 0.1,
+            write_files: vec![(meta_path, intermediate_meta(spec))],
+            startup: None,
+        });
+    }
 
     if let Some(r) = spec.reencode.as_ref().filter(|r| r.encoder.is_gpu()) {
         steps.push(Step {
@@ -963,12 +1185,12 @@ pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
             // Stessa cadenza fissa in entrambe le passate: ai punti di giunzione tra
             // i pezzi FFmpeg potrebbe altrimenti duplicare fotogrammi in modo diverso,
             // e la seconda passata di x265 fallirebbe.
-            a.extend([
-                s("-fps_mode"),
-                s("cfr"),
-                s("-r"),
-                exact_rate(spec.video.fps.as_deref()),
-            ]);
+            // Gli fps restano quelli della sorgente: si forzano solo quando la
+            // playlist li indica, altrimenti FFmpeg tiene quelli del flusso.
+            a.extend([s("-fps_mode"), s("cfr")]);
+            if spec.video.fps.is_some() {
+                a.extend([s("-r"), exact_rate(spec.video.fps.as_deref())]);
+            }
             let (key, params) = encoder_params(r, &spec.video, pass);
             a.extend([key, params]);
             let first_of_two = matches!(pass, Some((1, _))) && n_passes == 2;
@@ -1017,11 +1239,18 @@ pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
                 s("ac3"),
                 s("-b:a"),
                 format!("{kbps}k"),
-                s("-ac"),
-                s(t.ac3_channels(kbps)),
+                // L'audio convertito parte dallo stesso istante del video e
+                // copre eventuali buchi con silenzio, così resta in sincrono.
+                s("-af"),
+                s("aresample=async=1:first_pts=0"),
                 s("-f"),
                 s("ac3"),
             ]);
+            // Sotto i 256 kbps il Dolby Digital si fa in stereo; altrimenti FFmpeg
+            // tiene i canali della sorgente (riducendo un 7.1 a 5.1).
+            if kbps < 256 {
+                a.extend([s("-ac"), s("2")]);
+            }
             a.push(path_str(&audio_es_path(spec, t.pid)));
             steps.push(Step {
                 label: format!(
@@ -1109,11 +1338,15 @@ mod tests {
                     path: PathBuf::from("/src/BDMV/STREAM/00001.m2ts"),
                     in_secs: 600.0,
                     out_secs: 3000.0,
+                    clip_start_secs: None,
+                    clip_end_secs: None,
                 },
                 Segment {
                     path: PathBuf::from("/src/BDMV/STREAM/00002.m2ts"),
                     in_secs: 600.0,
                     out_secs: 6600.0,
+                    clip_start_secs: None,
+                    clip_end_secs: None,
                 },
             ],
             playlist: Some(PathBuf::from("/src/BDMV/PLAYLIST/00800.mpls")),
@@ -1196,23 +1429,27 @@ mod tests {
     }
 
     #[test]
-    fn nvenc_reads_ffconcat_and_keeps_hdr10() {
+    fn nvenc_reads_intermediate_and_keeps_hdr10() {
         let mut r = x265();
         r.encoder = Encoder::NvEnc;
         let sp = spec(Some(r), Output::Iso);
         let steps = build_steps(&sp).unwrap();
-        // Un solo passo video (le due passate le fa NVEnc), poi AC3 e tsMuxeR.
-        assert_eq!(steps.len(), 3);
-        let a = steps[0].args.join(" ");
-        assert_eq!(steps[0].tool, Tool::NvEncC);
+        // Estrazione, un solo passo video (le due passate le fa NVEnc), AC3, tsMuxeR.
+        assert_eq!(steps.len(), 4);
+        let a = steps[1].args.join(" ");
+        assert_eq!(steps[1].tool, Tool::NvEncC);
         // 8400 s a 23.976 fps.
         assert_eq!(
-            steps[0].progress,
+            steps[1].progress,
             ProgressKind::Frames {
                 total_frames: 201_399
             }
         );
-        assert!(a.contains("--avhw --input-format concat --input-option safe:0 -i"));
+        assert!(a.starts_with(&format!(
+            "--avhw -i {} --avsync forcecfr",
+            work("titolo.m2ts")
+        )));
+        assert!(!a.contains("concat"));
         assert!(a.contains("-c hevc --vbr 42000"));
         assert!(a.contains("--multipass 2pass-full"));
         assert!(a.contains("--output-depth 10"));
@@ -1238,7 +1475,7 @@ mod tests {
         r.resize_720 = true;
         r.quality = 4;
         sp.reencode = Some(r);
-        let a = build_steps(&sp).unwrap()[0].args.join(" ");
+        let a = build_steps(&sp).unwrap()[1].args.join(" ");
         assert!(a.contains("-c h264"));
         assert!(a.contains("--quality best"));
         assert!(a.contains("--output-res 1280x720"));
@@ -1278,40 +1515,95 @@ mod tests {
     }
 
     #[test]
-    fn remux_steps_only_convert_audio_and_mux() {
-        let steps = build_steps(&spec(None, Output::Iso)).unwrap();
-        assert_eq!(steps.len(), 2);
-        assert_eq!(steps[0].tool, Tool::Ffmpeg);
-        assert!(
-            steps[0].args.contains(&s("0:2")),
-            "audio ita = terzo flusso dichiarato"
-        );
-        assert!(steps[0]
-            .args
-            .windows(2)
-            .any(|w| w[0] == "-f" && w[1] == "concat"));
-        let (path, list) = &steps[0].write_files[0];
-        assert_eq!(path_str(path), work("titolo.ffconcat"));
+    fn remux_steps_extract_convert_audio_and_mux() {
+        let sp = spec(None, Output::Iso);
+        let steps = build_steps(&sp).unwrap();
+        assert_eq!(steps.len(), 3);
+        // 1. tsMuxeR estrae dalla playlist video e audio da convertire.
+        assert_eq!(steps[0].tool, Tool::TsMuxer);
+        assert_eq!(steps[0].args[1], work("titolo.m2ts"));
+        let src = "\"/src/BDMV/PLAYLIST/00800.mpls\"";
         assert_eq!(
-            list,
-            "ffconcat version 1.0\n\
-             stream\nexact_stream_id 0x1011\nstream\nexact_stream_id 0x1100\n\
-             stream\nexact_stream_id 0x1101\nstream\nexact_stream_id 0x1200\n\
-             file '/src/BDMV/STREAM/00001.m2ts'\ninpoint 600.000000\noutpoint 3000.000000\n\
-             file '/src/BDMV/STREAM/00002.m2ts'\ninpoint 600.000000\noutpoint 6600.000000\n"
+            steps[0].write_files[0].1,
+            format!(
+                "MUXOPT --no-pcr-on-video-pid --new-audio-pes --vbr --vbv-len=500\n\
+                 V_MPEGH/ISO/HEVC, {src}, track=4113\n\
+                 A_DTS, {src}, track=4353\n"
+            )
         );
-        assert_eq!(steps[1].tool, Tool::TsMuxer);
-        assert_eq!(steps[1].write_files.len(), 1);
+        // 2. FFmpeg converte l'audio dal file intermedio, allineato al video.
+        let a = &steps[1].args;
+        assert_eq!(steps[1].tool, Tool::Ffmpeg);
+        assert!(a.contains(&work("titolo.m2ts")));
+        assert!(a.contains(&s("0:a:0")));
+        assert!(a.contains(&s("aresample=async=1:first_pts=0")));
+        assert!(!a.contains(&s("concat")));
+        assert!(steps[1].write_files.is_empty());
+        // 3. tsMuxeR crea il disco.
+        assert_eq!(steps[2].tool, Tool::TsMuxer);
+    }
+
+    #[test]
+    fn partial_clips_are_cut_then_joined() {
+        let mut sp = spec(None, Output::Iso);
+        sp.audio[1].convert_to_ac3_kbps = None;
+        // Il primo pezzo usa tutto il clip, il secondo solo una parte.
+        sp.segments[0].clip_start_secs = Some(600.0);
+        sp.segments[0].clip_end_secs = Some(3000.0);
+        sp.segments[1].clip_start_secs = Some(500.0);
+        sp.segments[1].clip_end_secs = Some(7000.0);
+        assert!(needs_cutting(&sp));
+        let steps = build_steps(&sp).unwrap();
+        assert_eq!(steps.len(), 3, "2 tagli + disco");
+        let m0 = &steps[0].write_files[0].1;
+        assert!(!m0.contains("--cut-start"), "{m0}");
+        let m1 = &steps[1].write_files[0].1;
+        assert!(
+            m1.contains("--cut-start=100000ms --cut-end=6100000ms"),
+            "{m1}"
+        );
+        assert!(m1.contains("\"/src/BDMV/STREAM/00002.m2ts\", track=4117"));
+        assert!(m1.contains("A_DTS, \"/src/BDMV/STREAM/00002.m2ts\", track=4353"));
+        let meta = tsmuxer_meta(&sp);
+        let joined = format!(
+            "\"{}\"+\"{}\"",
+            work("pezzo_000.m2ts"),
+            work("pezzo_001.m2ts")
+        );
+        assert!(meta.contains(&format!("V_MPEGH/ISO/HEVC, {joined}, track=4113")));
+        assert!(meta.contains(&format!("V_MPEGH/ISO/HEVC, {joined}, track=4114")));
+        assert!(meta.contains(&format!("A_DTS, {joined}, track=4353, lang=ita")));
+        assert!(meta.contains(&format!("S_HDMV/PGS, {joined}, track=4608, lang=ita")));
+        assert!(!meta.contains("00800.mpls"));
+    }
+
+    #[test]
+    fn repeated_clip_needs_cutting() {
+        let mut sp = spec(None, Output::Iso);
+        sp.segments[1].path = sp.segments[0].path.clone();
+        assert!(needs_cutting(&sp));
+    }
+
+    #[test]
+    fn plain_copy_needs_no_intermediate() {
+        let mut sp = spec(None, Output::Iso);
+        sp.audio[1].convert_to_ac3_kbps = None;
+        let steps = build_steps(&sp).unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].tool, Tool::TsMuxer);
     }
 
     #[test]
     fn reencode_uhd_uses_x265_hdr10_two_pass() {
         let sp = spec(Some(x265()), Output::BdmvFolder);
         let steps = build_steps(&sp).unwrap();
-        assert_eq!(steps.len(), 4, "2 passate + audio + mux");
-        let p1 = &steps[0].args;
-        let p2 = &steps[1].args;
+        assert_eq!(steps.len(), 5, "estrazione + 2 passate + audio + mux");
+        let p1 = &steps[1].args;
+        let p2 = &steps[2].args;
         assert!(p1.contains(&s("null")));
+        assert!(p1.contains(&s("0:v:0")));
+        // Gli fps restano quelli della sorgente.
+        assert!(p2.windows(2).any(|w| w[0] == "-r" && w[1] == "24000/1001"));
         assert!(p2.contains(&work("video.hevc")));
         assert!(p2.contains(&s("yuv420p10le")));
         assert!(p2.contains(&s("42000k")));
@@ -1364,7 +1656,7 @@ mod tests {
             frame: None,
         });
         let steps = build_steps(&sp).unwrap();
-        let a = &steps[0].args;
+        let a = &steps[1].args;
         let params = &a[a.iter().position(|x| x == "-x264-params").unwrap() + 1];
         assert!(params.contains("bluray-compat=1") && params.contains("level=4.1"));
         assert!(a.contains(&work("video.264")));

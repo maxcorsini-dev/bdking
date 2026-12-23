@@ -896,6 +896,8 @@ impl App {
                 path: g.path,
                 in_secs: g.in_secs,
                 out_secs: g.out_secs,
+                clip_start_secs: g.clip_start_secs,
+                clip_end_secs: g.clip_end_secs,
             })
             .collect();
         let video_pid = video.track.pid;
