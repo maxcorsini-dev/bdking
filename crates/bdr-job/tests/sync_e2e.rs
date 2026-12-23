@@ -94,8 +94,10 @@ fn audio_digit(file: &Path, t: f64, track: usize) -> u32 {
         "-",
     ]);
     let samples: Vec<i16> = raw
-        .chunks_exact(2)
-        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| i16::from_le_bytes(*c))
         .collect();
     let crossings = samples
         .windows(2)
