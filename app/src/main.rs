@@ -34,7 +34,7 @@ use bdr_tools::{Found, Tool};
 use eframe::egui;
 use full_disc::FullDisc;
 use mkv::MkvFile;
-use settings::{EncoderChoice, Mode, Project, Settings, TrackChoice};
+use settings::{EncoderChoice, Mode, Project, Settings, StartSubtitle, TrackChoice};
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -74,6 +74,8 @@ struct UiTrack {
     better_converted: bool,
     /// Velocità del Dolby Digital adatta a questa traccia (solo da MKV).
     ac3_kbps: Option<u32>,
+    /// Sottotitoli forzati: traducono solo scritte e battute in altre lingue.
+    forced: bool,
 }
 
 type AnalysisResult = Arc<Mutex<Option<Result<TitleAnalysis, String>>>>;
@@ -134,6 +136,8 @@ struct App {
     pending_removed: Option<Removed>,
     /// Traccia audio scelta a mano per l'avvio del film.
     default_audio: Option<u16>,
+    /// Sottotitoli da mostrare all'avvio del film.
+    start_subtitle: StartSubtitle,
     /// Scelte del progetto aperto, da applicare quando arrivano le tracce.
     pending_choices: Option<Vec<TrackChoice>>,
     settings: Settings,
@@ -171,6 +175,7 @@ impl App {
             pending_removed: None,
             pending_choices: None,
             default_audio: None,
+            start_subtitle: StartSubtitle::Auto,
             saved_settings: settings.clone(),
             settings,
             settings_draft: None,
@@ -198,6 +203,7 @@ impl App {
         self.full = None;
         self.measured = None;
         self.default_audio = None;
+        self.start_subtitle = StartSubtitle::Auto;
         self.tracks.clear();
     }
 
@@ -213,6 +219,18 @@ impl App {
         let langs: Vec<_> = kept.iter().map(|t| t.track.language.clone()).collect();
         let i = settings::pick_default(&langs, &self.settings.audio_langs)?;
         Some(kept[i].track.pid)
+    }
+
+    /// Sottotitoli con cui parte il film, se ce ne sono.
+    fn start_subtitle(&self) -> Option<u16> {
+        let audio = self.default_audio();
+        let audio = self.tracks.iter().find(|t| Some(t.track.pid) == audio);
+        let kept: Vec<_> = self
+            .kept(TrackKind::Subtitle)
+            .map(|t| (t.track.pid, t.track.language.as_deref(), t.forced))
+            .collect();
+        self.start_subtitle
+            .pick(&kept, audio.and_then(|t| t.track.language.as_deref()))
     }
 
     fn kept(&self, kind: TrackKind) -> impl Iterator<Item = &UiTrack> {
@@ -292,6 +310,7 @@ impl App {
     fn select_title(&mut self, i: usize) {
         self.selected_title = i;
         self.default_audio = None;
+        self.start_subtitle = StartSubtitle::Auto;
         if let Some(a) = self.analysis.take() {
             a.progress.cancel.store(true, Ordering::Relaxed);
         }
@@ -587,6 +606,7 @@ impl App {
             disc,
             title,
             default_audio: self.default_audio,
+            start_subtitle: self.start_subtitle,
             force_reencode: self.mkv.as_ref().is_some_and(|m| m.force_reencode),
             tracks: self
                 .tracks
@@ -651,6 +671,7 @@ impl App {
             }
         }
         self.default_audio = p.default_audio;
+        self.start_subtitle = p.start_subtitle;
     }
 
     // ---- Lavori e coda ----
@@ -955,9 +976,9 @@ impl App {
                     pid: t.track.pid,
                     language: t.track.language.clone(),
                     text: None,
-                    forced: false,
                 })
                 .collect(),
+            start_subtitle: self.start_subtitle(),
             reencode,
             output: s.output,
             work_dir,
@@ -1038,6 +1059,7 @@ fn mk(
         codec,
         must_convert: false,
         better_converted: false,
+        forced: false,
         ac3_kbps: None,
     }
 }

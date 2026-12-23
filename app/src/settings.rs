@@ -187,6 +187,32 @@ pub struct TrackChoice {
     pub convert_kbps: Option<u32>,
 }
 
+/// Sottotitoli visibili quando parte il film.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StartSubtitle {
+    /// Nessuna scelta: i forzati nella lingua dell'audio, se ci sono.
+    #[default]
+    Auto,
+    Off,
+    Track(u16),
+}
+
+impl StartSubtitle {
+    /// Traccia da mostrare. `kept` sono i sottotitoli tenuti: numero, lingua e
+    /// se sono forzati.
+    pub fn pick(self, kept: &[(u16, Option<&str>, bool)], audio: Option<&str>) -> Option<u16> {
+        let audio = audio.map(normalize_lang);
+        let found = match self {
+            Self::Off => None,
+            Self::Track(pid) => kept.iter().find(|t| t.0 == pid),
+            Self::Auto => kept
+                .iter()
+                .find(|t| t.2 && audio.is_some() && t.1.map(normalize_lang) == audio),
+        };
+        found.map(|t| t.0)
+    }
+}
+
 /// Progetto: disco (o file MKV), titolo, tracce scelte e impostazioni.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Project {
@@ -199,6 +225,8 @@ pub struct Project {
     /// Traccia audio scelta per l'avvio; senza, si sceglie in base alle lingue.
     #[serde(default)]
     pub default_audio: Option<u16>,
+    #[serde(default)]
+    pub start_subtitle: StartSubtitle,
     /// Ricodifica il video di un MKV anche se si potrebbe copiare.
     #[serde(default)]
     pub force_reencode: bool,
@@ -353,6 +381,24 @@ mod tests {
         assert_eq!(pick_default(&langs, &wanted(&["eng", "fra"])), Some(0));
         assert_eq!(pick_default(&langs, &[]), Some(0));
         assert_eq!(pick_default(&[], &wanted(&["ita"])), None);
+    }
+
+    #[test]
+    fn start_subtitle_can_be_automatic_chosen_or_off() {
+        use StartSubtitle::*;
+        let kept = [
+            (5, Some("ita"), false),
+            (6, Some("fre"), true),
+            (7, Some("ita"), true),
+        ];
+        assert_eq!(Auto.pick(&kept, Some("ita")), Some(7));
+        assert_eq!(Auto.pick(&kept, Some("fra")), Some(6));
+        assert_eq!(Auto.pick(&kept, Some("eng")), None);
+        assert_eq!(Auto.pick(&[(8, None, true)], None), None);
+        assert_eq!(Track(5).pick(&kept, Some("ita")), Some(5));
+        // Tolta dal disco: non se ne accende un'altra al suo posto.
+        assert_eq!(Track(9).pick(&kept, Some("ita")), None);
+        assert_eq!(Off.pick(&kept, Some("ita")), None);
     }
 
     #[test]

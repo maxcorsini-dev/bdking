@@ -48,6 +48,7 @@ fn choices(info: &MkvInfo, dir: &Path, output: Output) -> MkvChoices {
     MkvChoices {
         audio: info.audio.iter().map(|a| (a.number, None)).collect(),
         subtitles: info.subtitles.iter().map(|s| s.number).collect(),
+        start_subtitle: None,
         fits: true,
         available_kbps: 30_000,
         force_reencode: false,
@@ -109,12 +110,12 @@ fn compatible_mkv_becomes_a_playable_iso() {
         "-f lavfi -i testsrc2=size=1920x1080:rate=24000/1001:duration=185 \
          -f lavfi -i sine=frequency=440:sample_rate=48000:duration=185 \
          -f lavfi -i sine=frequency=880:sample_rate=44100:duration=185 -i a.srt \
-         -map 0:v -map 1:a -map 2:a -map 3:s \
+         -map 0:v -map 1:a -map 2:a -map 3:s -map 3:s \
          -c:v libx264 -preset ultrafast -pix_fmt yuv420p -b:v 3M \
          -x264-params bluray-compat=1:keyint=24:slices=4:level=4.1 \
          -c:a:0 ac3 -ac:a:0 6 -b:a:0 640k -c:a:1 aac -ac:a:1 2 -c:s copy \
          -metadata:s:a:0 language=eng -metadata:s:a:1 language=ita \
-         -metadata:s:s:0 language=ita film.mkv",
+         -metadata:s:s:0 language=eng -metadata:s:s:1 language=ita film.mkv",
     );
     let mkv = dir.join("film.mkv");
     let info = MkvInfo::open(&mkv).unwrap();
@@ -134,6 +135,17 @@ fn compatible_mkv_becomes_a_playable_iso() {
     let command = [0x51, 0xc0, 0, 1, 0x80, 1, 0x80, 1];
     assert!(objects.windows(8).any(|w| w == command));
 
+    // Sottotitoli italiani, secondi nel disco, visibili da subito.
+    c.out_path = dir.join("SOTTOTITOLI");
+    c.start_subtitle = Some(info.subtitles[1].number);
+    run(&info, &c);
+    let (disc, _, _) = read_disc(&c.out_path);
+    let subtitles = &disc.titles[0].playlist.streams().unwrap().subtitles;
+    assert_eq!(subtitles[1].language.as_deref(), Some("ita"));
+    let objects = std::fs::read(c.out_path.join("BDMV/MovieObject.bdmv")).unwrap();
+    let command = [0x51, 0xc0, 0, 1, 0x80, 1, 0xc0, 2];
+    assert!(objects.windows(8).any(|w| w == command));
+
     let c = choices(&info, &dir, Output::Iso);
     let log = run(&info, &c);
     assert!(log.contains("Impostati audio e sottotitoli di avvio"));
@@ -149,7 +161,7 @@ fn compatible_mkv_becomes_a_playable_iso() {
     let count = |k: &str| probe.lines().filter(|l| l.contains(k)).count();
     assert_eq!(count("h264,1920,1080"), 1, "{probe}");
     assert_eq!(count("ac3"), 2, "{probe}");
-    assert_eq!(count("hdmv_pgs_subtitle"), 1, "{probe}");
+    assert_eq!(count("hdmv_pgs_subtitle"), 2, "{probe}");
     let duration: f64 = probe
         .lines()
         .find_map(|l| l.strip_prefix("format,"))

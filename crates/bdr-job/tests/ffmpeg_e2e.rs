@@ -113,6 +113,7 @@ fn reencode_convert_and_mkv_with_real_ffmpeg() {
             channels: None,
         }],
         subtitles: vec![],
+        start_subtitle: None,
         reencode: Some(Reencode {
             encoder: Encoder::X265,
             video_kbps: 300,

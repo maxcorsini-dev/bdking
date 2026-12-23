@@ -10,7 +10,7 @@ use bdr_plan::Target;
 use eframe::egui;
 
 use crate::settings::{
-    self, EncoderChoice, Mode, Settings, LANGUAGES, PRIORITY_LABELS, QUALITY_LABELS,
+    self, EncoderChoice, Mode, Settings, StartSubtitle, LANGUAGES, PRIORITY_LABELS, QUALITY_LABELS,
 };
 use crate::{fmt_duration, mkv, space_bar, system, App, QueueStatus, Tab};
 
@@ -859,7 +859,9 @@ impl App {
         let total = report.map(|r| r.original_bytes).unwrap_or(0).max(1);
         let kbps = self.settings.ac3_kbps;
         let default_audio = self.default_audio();
+        let start_subtitle = self.start_subtitle();
         let mut chosen = None;
+        let mut chosen_subtitle = None;
         egui::ScrollArea::vertical()
             .id_salt("tracks")
             .show(ui, |ui| {
@@ -890,6 +892,24 @@ impl App {
                                     .clicked()
                                 {
                                     chosen = Some(tr.pid);
+                                }
+                            } else if tr.kind == TrackKind::Subtitle {
+                                // Casella e non pulsante: si può anche non sceglierne.
+                                let mut on = start_subtitle == Some(tr.pid);
+                                let check = egui::Checkbox::without_text(&mut on);
+                                if ui
+                                    .add_enabled(tr.keep, check)
+                                    .on_hover_text(
+                                        "Il film parte con questi sottotitoli visibili. \
+                                         Senza nessuna spunta parte senza sottotitoli.",
+                                    )
+                                    .changed()
+                                {
+                                    chosen_subtitle = Some(if on {
+                                        StartSubtitle::Track(tr.pid)
+                                    } else {
+                                        StartSubtitle::Off
+                                    });
                                 }
                             } else {
                                 ui.label("");
@@ -937,6 +957,9 @@ impl App {
             });
         if chosen.is_some() {
             self.default_audio = chosen;
+        }
+        if let Some(s) = chosen_subtitle {
+            self.start_subtitle = s;
         }
     }
 

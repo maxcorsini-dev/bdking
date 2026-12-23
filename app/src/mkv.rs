@@ -261,6 +261,7 @@ impl App {
                     Some(Codec::PresentationGraphics),
                 );
                 u.track.keep = keep;
+                u.forced = forced;
                 out.push(u);
             }
         }
@@ -307,6 +308,7 @@ impl App {
                 .kept(TrackKind::Subtitle)
                 .map(|t| t.track.pid)
                 .collect(),
+            start_subtitle: self.start_subtitle(),
             fits: matches!(report.verdict, Verdict::Fits { .. }),
             available_kbps: report.available_video_kbps(m.info.duration_secs),
             force_reencode: m.force_reencode,

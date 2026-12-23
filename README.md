@@ -54,14 +54,16 @@ cargo run -p bdking
 Su Linux la finestra di scelta cartella usa il portale XDG del desktop
 (`xdg-desktop-portal`), presente nelle distribuzioni moderne.
 
-## Audio predefinito
+## Audio e sottotitoli all'avvio
 
 Nella tabella delle tracce la colonna "All'avvio" indica l'audio con cui parte il
 film. Senza una scelta, bdking usa la prima traccia nella lingua preferita delle
 impostazioni. Quella traccia diventa la prima del disco e il disco la imposta
-all'avvio, così non decide la lingua del lettore. I sottotitoli partono spenti,
-tranne quelli forzati nella stessa lingua dell'audio (da MKV). Non vale per la copia del
-disco completo, dove decidono i menu originali.
+all'avvio, così non decide la lingua del lettore.
+
+La stessa colonna ha una casella per i sottotitoli: se ne può spuntare uno solo, o
+nessuno per partire senza. In un MKV quelli forzati nella lingua dell'audio sono già
+spuntati. Non vale per la copia del disco completo, dove decidono i menu originali.
 
 ## Disco completo con menu
 

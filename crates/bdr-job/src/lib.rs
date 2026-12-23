@@ -92,9 +92,6 @@ pub struct SubtitleTrack {
     /// Presente se sono testo e non immagini PGS.
     #[serde(default)]
     pub text: Option<TextSubtitle>,
-    /// Traduce solo scritte e battute in altre lingue: si vede da subito.
-    #[serde(default)]
-    pub forced: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,6 +261,8 @@ pub struct JobSpec {
     /// La prima è quella che parte da sola.
     pub audio: Vec<AudioTrack>,
     pub subtitles: Vec<SubtitleTrack>,
+    /// Sottotitoli visibili da subito, tra quelli in `subtitles`.
+    pub start_subtitle: Option<u16>,
     pub reencode: Option<Reencode>,
     pub output: Output,
     /// Cartella di destinazione, oppure file `.iso`/`.mkv`.
@@ -808,14 +807,14 @@ pub fn tsmuxer_meta(spec: &JobSpec) -> String {
     lines.join("\n") + "\n"
 }
 
-/// Sottotitoli visibili all'avvio: solo i forzati nella lingua dell'audio.
+/// Posizione nel disco dei sottotitoli visibili da subito.
+fn start_position(spec: &JobSpec) -> Option<usize> {
+    let pid = spec.start_subtitle?;
+    spec.subtitles.iter().position(|t| t.pid == pid)
+}
+
 fn start_subtitles(spec: &JobSpec) -> StartSubtitles {
-    let language = spec.audio.first().and_then(|a| a.language.as_ref());
-    let forced = spec
-        .subtitles
-        .iter()
-        .position(|t| t.forced && t.language.as_ref() == language);
-    match forced {
+    match start_position(spec) {
         Some(i) => StartSubtitles::Shown(i as u16 + 1),
         None if spec.subtitles.is_empty() => StartSubtitles::None,
         None => StartSubtitles::Hidden,
@@ -1071,6 +1070,12 @@ pub fn build_steps(spec: &JobSpec) -> Result<Vec<Step>, BuildError> {
                 a.extend([s("-disposition:a"), s("0")]);
                 a.extend([s("-disposition:a:0"), s("default")]);
             }
+            if !spec.subtitles.is_empty() {
+                a.extend([s("-disposition:s"), s("0")]);
+            }
+            if let Some(i) = start_position(spec) {
+                a.extend([format!("-disposition:s:{i}"), s("default")]);
+            }
             a.extend([
                 s("-c"),
                 s("copy"),
@@ -1141,8 +1146,8 @@ mod tests {
                 pid: 0x1200,
                 language: Some(s("ita")),
                 text: None,
-                forced: false,
             }],
+            start_subtitle: None,
             reencode,
             output,
             out_path: PathBuf::from("/out/FILM"),
@@ -1170,6 +1175,24 @@ mod tests {
             quality: 3,
             frame: None,
         }
+    }
+
+    #[test]
+    fn start_subtitle_is_optional() {
+        let mut sp = spec(None, Output::Mkv);
+        sp.subtitles.push(SubtitleTrack {
+            pid: 0x1201,
+            language: Some(s("ita")),
+            text: None,
+        });
+        let args = |sp: &JobSpec| build_steps(sp).unwrap().last().unwrap().args.join(" ");
+        assert_eq!(start_subtitles(&sp), StartSubtitles::Hidden);
+        assert!(!args(&sp).contains("-disposition:s:"));
+        sp.start_subtitle = Some(0x1201);
+        assert_eq!(start_subtitles(&sp), StartSubtitles::Shown(2));
+        assert!(args(&sp).contains("-disposition:s 0 -disposition:s:1 default"));
+        sp.subtitles.clear();
+        assert_eq!(start_subtitles(&sp), StartSubtitles::None);
     }
 
     #[test]

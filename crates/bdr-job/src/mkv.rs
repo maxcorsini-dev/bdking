@@ -757,6 +757,8 @@ pub struct MkvChoices {
     /// quello del disco: la prima parte da sola.
     pub audio: Vec<(u16, Option<u32>)>,
     pub subtitles: Vec<u16>,
+    /// Sottotitoli visibili da subito, se se ne vogliono.
+    pub start_subtitle: Option<u16>,
     /// Il disco è abbastanza grande per il video com'è.
     pub fits: bool,
     /// Spazio che resta per il video, in kbit/s.
@@ -940,7 +942,6 @@ impl MkvInfo {
                 Some(SubtitleTrack {
                     pid: s.number,
                     language: s.language.clone(),
-                    forced: s.forced,
                     text: match s.kind {
                         SubtitleKind::Pgs => None,
                         SubtitleKind::Text(t) => Some(t),
@@ -988,6 +989,7 @@ impl MkvInfo {
             extra_video_pids: Vec::new(),
             audio,
             subtitles,
+            start_subtitle: c.start_subtitle,
             reencode,
             output: c.output,
             out_path: c.out_path.clone(),
@@ -1153,6 +1155,7 @@ mod tests {
         let mut c = MkvChoices {
             audio: vec![(4, None), (9, None)],
             subtitles: vec![12],
+            start_subtitle: None,
             fits: true,
             available_kbps: 30_000,
             force_reencode: false,

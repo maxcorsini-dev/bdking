@@ -25,7 +25,7 @@ pub enum StartSubtitles {
     None,
     /// Ci sono, ma si accendono solo dal telecomando.
     Hidden,
-    /// Si vede subito questa traccia (a partire da 1): i sottotitoli forzati.
+    /// Si vede subito questa traccia (a partire da 1).
     Shown(u16),
 }
 
