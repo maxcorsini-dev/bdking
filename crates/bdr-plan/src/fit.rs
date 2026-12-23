@@ -80,6 +80,15 @@ pub struct FitReport {
     pub verdict: Verdict,
 }
 
+impl FitReport {
+    /// Bitrate massimo del video nello spazio lasciato dalle altre tracce.
+    pub fn available_video_kbps(&self, duration_secs: f64) -> u32 {
+        let others = self.audio_bytes + self.subtitle_bytes + self.other_bytes;
+        let free = self.usable_bytes.saturating_sub(others);
+        (free as f64 * 8.0 / M2TS_OVERHEAD / duration_secs / 1000.0) as u32
+    }
+}
+
 impl Track {
     /// Byte che la traccia occuperà nel risultato, video escluso dalla ricodifica.
     pub fn output_bytes(&self, duration_secs: f64) -> u64 {

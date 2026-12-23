@@ -187,7 +187,33 @@ pub struct TrackChoice {
     pub convert_kbps: Option<u32>,
 }
 
-/// Progetto: disco, titolo, tracce scelte e impostazioni.
+/// Sottotitoli visibili quando parte il film.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StartSubtitle {
+    /// Nessuna scelta: i forzati nella lingua dell'audio, se ci sono.
+    #[default]
+    Auto,
+    Off,
+    Track(u16),
+}
+
+impl StartSubtitle {
+    /// Traccia da mostrare. `kept` sono i sottotitoli tenuti: numero, lingua e
+    /// se sono forzati.
+    pub fn pick(self, kept: &[(u16, Option<&str>, bool)], audio: Option<&str>) -> Option<u16> {
+        let audio = audio.map(normalize_lang);
+        let found = match self {
+            Self::Off => None,
+            Self::Track(pid) => kept.iter().find(|t| t.0 == pid),
+            Self::Auto => kept
+                .iter()
+                .find(|t| t.2 && audio.is_some() && t.1.map(normalize_lang) == audio),
+        };
+        found.map(|t| t.0)
+    }
+}
+
+/// Progetto: disco (o file MKV), titolo, tracce scelte e impostazioni.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Project {
     pub disc: PathBuf,
@@ -196,6 +222,14 @@ pub struct Project {
     /// Tracce tolte nella copia del disco completo, per clip.
     #[serde(default)]
     pub removed: bdr_formats::edit::Removed,
+    /// Traccia audio scelta per l'avvio; senza, si sceglie in base alle lingue.
+    #[serde(default)]
+    pub default_audio: Option<u16>,
+    #[serde(default)]
+    pub start_subtitle: StartSubtitle,
+    /// Ricodifica il video di un MKV anche se si potrebbe copiare.
+    #[serde(default)]
+    pub force_reencode: bool,
     pub settings: Settings,
 }
 
@@ -304,6 +338,19 @@ pub fn pick_tracks(
         .collect()
 }
 
+/// Traccia audio con cui parte il film, tra quelle tenute: la prima nella lingua
+/// preferita, o in mancanza la prima in assoluto. Restituisce la posizione.
+pub fn pick_default(langs: &[Option<String>], wanted: &[String]) -> Option<usize> {
+    wanted
+        .iter()
+        .find_map(|w| {
+            langs
+                .iter()
+                .position(|l| l.as_deref().map(normalize_lang) == Some(w))
+        })
+        .or((!langs.is_empty()).then_some(0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,6 +371,34 @@ mod tests {
             pick_tracks(&langs, &wanted, false, false),
             [false, false, true, true, true, false]
         );
+    }
+
+    #[test]
+    fn film_starts_in_the_preferred_language() {
+        let langs = l(&["fre", "fre", "ita"]);
+        let wanted = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(pick_default(&langs, &wanted(&["ita", "fra"])), Some(2));
+        assert_eq!(pick_default(&langs, &wanted(&["eng", "fra"])), Some(0));
+        assert_eq!(pick_default(&langs, &[]), Some(0));
+        assert_eq!(pick_default(&[], &wanted(&["ita"])), None);
+    }
+
+    #[test]
+    fn start_subtitle_can_be_automatic_chosen_or_off() {
+        use StartSubtitle::*;
+        let kept = [
+            (5, Some("ita"), false),
+            (6, Some("fre"), true),
+            (7, Some("ita"), true),
+        ];
+        assert_eq!(Auto.pick(&kept, Some("ita")), Some(7));
+        assert_eq!(Auto.pick(&kept, Some("fra")), Some(6));
+        assert_eq!(Auto.pick(&kept, Some("eng")), None);
+        assert_eq!(Auto.pick(&[(8, None, true)], None), None);
+        assert_eq!(Track(5).pick(&kept, Some("ita")), Some(5));
+        // Tolta dal disco: non se ne accende un'altra al suo posto.
+        assert_eq!(Track(9).pick(&kept, Some("ita")), None);
+        assert_eq!(Off.pick(&kept, Some("ita")), None);
     }
 
     #[test]
