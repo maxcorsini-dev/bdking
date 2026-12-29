@@ -197,7 +197,7 @@ impl ProbeStream {
 fn ratio(s: &str, sep: char) -> Option<f64> {
     let (n, d) = s.split_once(sep)?;
     let (n, d): (f64, f64) = (n.parse().ok()?, d.parse().ok()?);
-    (n > 0.0 && d > 0.0).then(|| n / d)
+    (n > 0.0 && d > 0.0).then_some(n / d)
 }
 
 fn parse_secs(s: &Option<String>) -> Option<f64> {

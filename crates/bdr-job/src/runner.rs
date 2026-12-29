@@ -195,7 +195,7 @@ pub fn parse_frames(line: &str) -> Option<u64> {
 
 /// Tempo che manca, stimato da quanto è passato e da quanto è fatto.
 pub fn remaining_secs(fraction: f64, elapsed_secs: f64) -> Option<f64> {
-    (fraction > 0.001 && fraction < 1.0).then(|| elapsed_secs * (1.0 - fraction) / fraction)
+    (fraction > 0.001 && fraction < 1.0).then_some(elapsed_secs * (1.0 - fraction) / fraction)
 }
 
 /// Confronta i fotogrammi codificati con quelli attesi dalla playlist.
