@@ -13,11 +13,16 @@ pub struct HdrMeta {
 
 /// Argomenti di ffprobe che leggono i metadati dal primo fotogramma del video.
 pub fn ffprobe_args(input: &str, video_pid: u16) -> Vec<String> {
+    ffprobe_stream_args(input, &format!("i:{video_pid:#x}"))
+}
+
+/// Come `ffprobe_args`, con il flusso indicato nel modo di FFmpeg.
+pub fn ffprobe_stream_args(input: &str, stream: &str) -> Vec<String> {
     [
         "-v",
         "error",
         "-select_streams",
-        &format!("i:{video_pid:#x}"),
+        stream,
         "-print_format",
         "json",
         "-show_frames",
@@ -37,7 +42,7 @@ fn ratio(v: &serde_json::Value) -> Option<f64> {
     match s.split_once('/') {
         Some((n, d)) => {
             let (n, d): (f64, f64) = (n.trim().parse().ok()?, d.trim().parse().ok()?);
-            (d != 0.0).then(|| n / d)
+            (d != 0.0).then_some(n / d)
         }
         None => s.trim().parse().ok(),
     }

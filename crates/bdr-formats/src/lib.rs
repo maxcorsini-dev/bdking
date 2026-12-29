@@ -10,6 +10,7 @@ pub mod clpi;
 pub mod disc;
 pub mod edit;
 pub mod filter;
+pub mod mkv;
 pub mod mpls;
 pub mod ts;
 

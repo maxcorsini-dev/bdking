@@ -42,15 +42,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Scarica FFmpeg e tsMuxeR
+      - name: Scarica FFmpeg, tsMuxeR e MKVToolNix
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          python packaging/fetch-tools.py --platform windows --only ffmpeg tsmuxer
+          python packaging/fetch-tools.py --platform windows --only ffmpeg tsmuxer mkvtoolnix
           $ffmpeg = Get-ChildItem $env:BDKING_TOOLS_DIR -Recurse -Filter ffmpeg.exe | Select-Object -First 1
           $ffmpeg.DirectoryName >> $env:GITHUB_PATH
       - name: Ricodifica, audio e MKV
         run: cargo test -p bdr-job --test ffmpeg_e2e -- --ignored
+      - name: Da MKV a ISO
+        run: cargo test -p bdr-job --test mkv_to_disc -- --ignored --nocapture --test-threads 1
       - name: Disco completo
         run: cargo test -p bdr-job --test full_disc -- --ignored
       - name: Sincrono audio/video nella ricodifica

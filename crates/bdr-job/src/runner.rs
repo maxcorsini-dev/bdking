@@ -195,7 +195,7 @@ pub fn parse_frames(line: &str) -> Option<u64> {
 
 /// Tempo che manca, stimato da quanto è passato e da quanto è fatto.
 pub fn remaining_secs(fraction: f64, elapsed_secs: f64) -> Option<f64> {
-    (fraction > 0.001 && fraction < 1.0).then(|| elapsed_secs * (1.0 - fraction) / fraction)
+    (fraction > 0.001 && fraction < 1.0).then_some(elapsed_secs * (1.0 - fraction) / fraction)
 }
 
 /// Confronta i fotogrammi codificati con quelli attesi dalla playlist.
@@ -217,6 +217,15 @@ pub fn check_frames(step: &Step, done: Option<u64>) -> Option<String> {
             "Controllo durata: {done} fotogrammi su {total_frames} previsti dalla playlist, ok."
         )
     })
+}
+
+fn log_frame_check(step: &Step, st: &JobState) {
+    // Il lock va lasciato prima di scrivere nel registro, che lo richiede: in un
+    // `if let` resterebbe preso, bloccando il lavoro e la finestra.
+    let done = st.inner.lock().unwrap().frames;
+    if let Some(msg) = check_frames(step, done) {
+        st.log(msg);
+    }
 }
 
 /// Interpreta una riga di uscita e restituisce l'avanzamento del passo, se presente.
@@ -339,10 +348,26 @@ fn run_all(steps: &[Step], st: &Arc<JobState>, priority: Priority) -> Outcome {
         };
         match wait_with_progress(&mut child, step, st) {
             Ok(true) => {
-                st.set_fraction(1.0);
-                if let Some(msg) = check_frames(step, st.inner.lock().unwrap().frames) {
-                    st.log(msg);
+                for j in &step.joins {
+                    st.log("Aggiungo al TrueHD la parte Dolby Digital richiesta dai Blu-ray.");
+                    match j.apply(|| st.cancel.load(Ordering::Relaxed)) {
+                        Ok(()) => {}
+                        Err(_) if st.cancel.load(Ordering::Relaxed) => return Outcome::Cancelled,
+                        Err(e) => return Outcome::Failed(format!("traccia TrueHD: {e}")),
+                    }
                 }
+                if let Some(fix) = &step.startup {
+                    // Il disco funziona anche senza: si vedrebbero solo i sottotitoli.
+                    st.log(match fix.apply() {
+                        Ok(n) if n > 0 => "Impostati audio e sottotitoli di avvio.".into(),
+                        Ok(_) => "ATTENZIONE: comando di avvio non trovato, i sottotitoli \
+                                  potrebbero accendersi da soli."
+                            .to_string(),
+                        Err(e) => format!("ATTENZIONE: avvio del disco non corretto: {e}"),
+                    });
+                }
+                st.set_fraction(1.0);
+                log_frame_check(step, st);
             }
             Ok(false) => return Outcome::Cancelled,
             Err(e) => return Outcome::Failed(e),
@@ -499,9 +524,8 @@ mod tests {
         assert_eq!(parse_fps("frame=100"), None);
     }
 
-    #[test]
-    fn warns_when_frames_do_not_match_playlist() {
-        let step = Step {
+    fn gpu_step() -> Step {
+        Step {
             label: String::new(),
             tool: bdr_tools::Tool::NvEncC,
             args: vec![],
@@ -510,7 +534,29 @@ mod tests {
             },
             weight: 1.0,
             write_files: vec![],
-        };
+            startup: None,
+            joins: vec![],
+        }
+    }
+
+    #[test]
+    fn frame_check_does_not_lock_the_job() {
+        let st = Arc::new(JobState::new(vec![1.0]));
+        st.inner.lock().unwrap().frames = Some(147_934);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let job = Arc::clone(&st);
+        thread::spawn(move || {
+            log_frame_check(&gpu_step(), &job);
+            tx.send(()).unwrap();
+        });
+        let done = rx.recv_timeout(std::time::Duration::from_secs(5));
+        assert!(done.is_ok(), "il lavoro si è bloccato");
+        assert!(st.log_all()[0].contains("147934 fotogrammi"));
+    }
+
+    #[test]
+    fn warns_when_frames_do_not_match_playlist() {
+        let step = gpu_step();
         assert!(check_frames(&step, Some(147_934)).unwrap().contains("ok"));
         assert!(check_frames(&step, Some(141_000))
             .unwrap()

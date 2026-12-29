@@ -126,7 +126,7 @@ pub fn show(ui: &mut egui::Ui, r: &FitReport, target_label: &str) {
         ("Audio", AUDIO),
         ("Sottotitoli", SUBS),
         ("Altro", OTHER),
-        ("Disco originale", REMOVED),
+        ("Originale", REMOVED),
     ] {
         painter.rect_filled(
             Rect::from_min_size(Pos2::new(lx, ly - 6.0), Vec2::splat(12.0)),
@@ -174,6 +174,11 @@ pub fn verdict(ui: &mut egui::Ui, r: &FitReport, target_label: &str) {
             "Anche senza video, audio e sottotitoli scelti superano lo spazio: togli qualche traccia.".to_string(),
         ),
     };
+    message(ui, color, &title, &detail);
+}
+
+/// Riquadro colorato con un titolo e una spiegazione.
+pub fn message(ui: &mut egui::Ui, color: Color32, title: &str, detail: &str) {
     egui::Frame::new()
         .fill(color.gamma_multiply(0.18))
         .stroke(Stroke::new(1.5_f32, color))

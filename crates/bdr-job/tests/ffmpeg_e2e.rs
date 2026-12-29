@@ -81,6 +81,7 @@ fn reencode_convert_and_mkv_with_real_ffmpeg() {
 
     // 1) Ricodifica x265 a due passate + conversione audio (il mux tsMuxeR lo saltiamo).
     let spec = JobSpec {
+        mkv: None,
         // Primo pezzo: solo i primi 2 secondi del file; secondo pezzo: tutto il file.
         segments: vec![
             Segment {
@@ -113,8 +114,10 @@ fn reencode_convert_and_mkv_with_real_ffmpeg() {
             codec: AudioCodec::Ac3,
             language: Some("ita".into()),
             convert_to_ac3_kbps: Some(128),
+            channels: None,
         }],
         subtitles: vec![],
+        start_subtitle: None,
         reencode: Some(Reencode {
             encoder: Encoder::X265,
             video_kbps: 300,
@@ -124,6 +127,7 @@ fn reencode_convert_and_mkv_with_real_ffmpeg() {
             resize_720: false,
             deinterlace: false,
             quality: 3,
+            frame: None,
         }),
         output: Output::BdmvFolder,
         out_path: dir.join("out"),

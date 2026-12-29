@@ -186,6 +186,7 @@ fn case(name: &str, reencode: bool) {
     // 4. Ricodifica con x264, la prima traccia audio convertita e la seconda copiata.
     let out = dir.join("RISULTATO");
     let spec = JobSpec {
+        mkv: None,
         segments: disc
             .segments(title)
             .into_iter()
@@ -213,16 +214,20 @@ fn case(name: &str, reencode: bool) {
                 codec: AudioCodec::Ac3,
                 language: Some("eng".into()),
                 convert_to_ac3_kbps: reencode.then_some(384),
+                channels: None,
             },
             AudioTrack {
                 pid: 0x1101,
                 codec: AudioCodec::Ac3,
                 language: Some("ita".into()),
                 convert_to_ac3_kbps: None,
+                channels: None,
             },
         ],
         subtitles: Vec::new(),
+        start_subtitle: None,
         reencode: reencode.then(|| Reencode {
+            frame: None,
             encoder: Encoder::X264,
             video_kbps: 4000,
             two_pass: false,
